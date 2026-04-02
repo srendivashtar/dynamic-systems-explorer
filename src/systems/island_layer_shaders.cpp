@@ -1778,7 +1778,7 @@ void main() {
         float sunDiffuse = max(dot(normal, sunDir), 0.0);
         float moonDiffuse = max(dot(normal, moonDir), 0.0);
         float dayLight = 0.3 + 0.7 * sunDiffuse;
-        float nightLight = 0.05 + 0.12 * moonDiffuse;
+        float nightLight = 0.15 + 0.25 * moonDiffuse; // bright moonlight — can see terrain
         float lighting = mix(nightLight, dayLight, dayFactor);
 
         // Read simulation layers at hit point
@@ -1796,7 +1796,11 @@ void main() {
 
         vec3 color;
 
-        if (hit.hitWater) {
+        // Use actual elevation to decide water vs land (not hit flags)
+        // This handles edge cases where ray march misclassifies beach cells
+        bool isWaterCell = (elev < 0.0);
+
+        if (isWaterCell) {
             // Water surface
             float depth = -elev;
             float sst = oceanSfc.a;
@@ -1911,7 +1915,7 @@ void main() {
                     canopyNormal = normalize(normal + vec3(bx, 0, bz) * canopy * 0.8);
                 }
                 float canopyDiffuse = max(dot(canopyNormal, sunDir), 0.0);
-                float canopyLighting = 0.3 + 0.7 * mix(moonDiffuse * 0.15, canopyDiffuse, dayFactor);
+                float canopyLighting = 0.3 + 0.7 * mix(0.15 + moonDiffuse * 0.25, canopyDiffuse, dayFactor);
                 vegColor *= canopyLighting / max(lighting, 0.01); // replace base lighting with canopy lighting
 
                 // Health: unhealthy = desaturated, yellowing
@@ -1952,10 +1956,11 @@ void main() {
             color = mix(color, color * vec3(1.15, 0.85, 0.7), twilightFactor * 0.35);
         }
 
-        // Night blue tint on surfaces
-        if (dayFactor < 0.9) {
-            vec3 nightTint = color * vec3(0.4, 0.5, 0.8);
-            color = mix(nightTint, color, dayFactor);
+        // Subtle night blue shift (moonlight is blue-ish)
+        if (dayFactor < 0.5) {
+            float nightStr = 1.0 - dayFactor * 2.0; // 0 at day, 1 at night
+            vec3 moonTint = color * vec3(0.7, 0.8, 1.0); // gentle blue shift, keep brightness
+            color = mix(color, moonTint, nightStr * 0.4); // only 40% shift
         }
 
         // Cloud shadow on surface — subtle, only visible for dense clouds
@@ -1964,9 +1969,9 @@ void main() {
             color *= 1.0 - clamp(shadowStr, 0.0, 0.15);
         }
 
-        // Distance fog (day/night aware)
-        float fogT = clamp(hit.dist / 3.0, 0.0, 0.5);
-        color = mix(color, fogColor3d, fogT);
+        // Distance fog — very subtle, only at far distances
+        float fogT = clamp((hit.dist - 1.5) / 5.0, 0.0, 0.25); // starts beyond 1.5 units, max 25%
+        if (fogT > 0.0) color = mix(color, fogColor3d, fogT);
 
 )" R"(
         // ── VALLEY FOG at dawn ──────────────────────────────────
