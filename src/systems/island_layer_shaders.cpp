@@ -194,28 +194,46 @@ void main() {
         elev -= valleyDepth * valleyWidth * elev * 0.4;
     }
 
-    // ── CONTINENTAL SHELF + REEF ──────────────────────────────
-    // Reef only forms in shallow water near the coast (not a ring)
-    // Shelf follows the irregular coastline shape
-    float shelfEdge = localRadius + u_reef_width;
-    if (elev < 0.0 && dist < shelfEdge && dist > localRadius * 0.7) {
-        // Gradually shallow toward coast
-        float shelfFactor = smoothstep(shelfEdge, localRadius * 0.9, dist);
-        float shelfNoise = noise(uv * 30.0 + seedF * 2.1) * 3.0; // irregular shelf depth
-        float shelfDepth = mix(-80.0, -3.0 - shelfNoise, shelfFactor);
-        elev = max(elev, shelfDepth);
+    // ── SEAMOUNT BATHYMETRY (Sipadan-style) ─────────────────
+    // Narrow fringing reef, then VERTICAL WALL drop-off
+
+    // Reef shelf: narrow band just offshore, following irregular coastline
+    float shelfEdge = localRadius + u_reef_width * 0.5; // narrow shelf
+    float wallBase = localRadius + u_reef_width;         // wall starts here
+
+    if (elev < 0.0 && dist < shelfEdge && dist > localRadius * 0.85) {
+        // Shallow reef flat: 2-10m depth with coral texture
+        float shelfPos = smoothstep(shelfEdge, localRadius * 0.9, dist);
+        float reefNoise = noise(uv * 40.0 + seedF * 2.1) * 4.0;
+        float reefDepth = mix(-12.0, -2.0 - reefNoise, shelfPos);
+        elev = max(elev, reefDepth);
     }
 
-    // ── DEEP OCEAN ────────────────────────────────────────────
-    float deepStart = localRadius + u_reef_width * 3.0;
-    if (dist > deepStart) {
-        float deepFactor = smoothstep(deepStart, 0.7, dist);
-        elev = min(elev, mix(elev, -4000.0, deepFactor));
+    // The Wall: extreme vertical drop from reef shelf to deep
+    // Sipadan drops from -10m to -600m in ~50 horizontal meters
+    if (dist > shelfEdge && dist < wallBase + 0.02) {
+        float wallProgress = smoothstep(shelfEdge, shelfEdge + 0.008, dist); // very narrow transition
+        float wallDepth = mix(-12.0, -800.0, wallProgress * wallProgress); // quadratic = steeper top
+        // Add wall texture: overhangs, crevices
+        float wallNoise = noise(vec2(angle * 20.0 + seedF, dist * 500.0)) * 50.0;
+        wallDepth += wallNoise * wallProgress;
+        elev = min(elev, wallDepth);
     }
 
-    // Ensure ocean baseline beyond island
-    if (dist > localRadius * 1.1 && elev > -10.0 && falloff < 0.1) {
-        elev = min(elev, -30.0);
+    // Deep ocean floor: seamount base
+    if (dist > wallBase) {
+        float distFromWall = dist - wallBase;
+        // Seamount pillar: stays deep close to island, gradually deeper further out
+        float pillarDepth = -800.0 - distFromWall * 3000.0; // slopes away from seamount
+        float floorNoise = fbm(uv * 5.0 + seedF * 0.7, 3) * 200.0;
+        pillarDepth += floorNoise;
+        pillarDepth = max(pillarDepth, -4000.0); // ocean floor cap
+        elev = min(elev, pillarDepth);
+    }
+
+    // Ensure ocean beyond island (cleanup any land artifacts from noise)
+    if (dist > localRadius * 1.05 && falloff < 0.05 && elev > -5.0) {
+        elev = min(elev, -10.0);
     }
 
     // ── DERIVED CHANNELS ──────────────────────────────────────
@@ -1262,19 +1280,26 @@ void main() {
         float pelagicDensity = pelagicData.r;
 
         // === BASE: terrain elevation coloring ===
-        if (elev < -100.0) {
-            // Deep ocean: SST tints blue (cold=dark, warm=lighter)
-            float warmth = clamp((sst - 20.0) / 12.0, 0.0, 1.0);
-            color = mix(vec4(0.01, 0.03, 0.12, 1.0), vec4(0.05, 0.12, 0.35, 1.0), warmth);
-        } else if (elev < -30.0) {
-            // Mid ocean: SST coloring + current streaks via LIC
-            float warmth = clamp((sst - 20.0) / 12.0, 0.0, 1.0);
-            color = mix(vec4(0.02, 0.06, 0.18, 1.0), vec4(0.08, 0.2, 0.5, 1.0), warmth);
+        if (elev < -600.0) {
+            // Abyss: very dark, cold water
+            float abyssT = clamp((elev + 4000.0) / 3400.0, 0.0, 1.0);
+            color = mix(vec4(0.005, 0.01, 0.04, 1.0), vec4(0.01, 0.03, 0.1, 1.0), abyssT);
+        } else if (elev < -100.0) {
+            // Deep wall zone: dark blue with depth shading
+            float wallT = clamp((elev + 600.0) / 500.0, 0.0, 1.0);
+            color = mix(vec4(0.01, 0.03, 0.1, 1.0), vec4(0.03, 0.08, 0.25, 1.0), wallT);
+            // Wall texture: slight variation to show the cliff face
+            float wallDetail = clamp(abs(elev) * 0.001, 0.0, 0.15);
+            color.rgb -= wallDetail * 0.5;
+        } else if (elev < -15.0) {
+            // Upper wall / steep drop: transitional blue
+            float warmth = clamp((sst - 15.0) / 15.0, 0.0, 1.0);
+            color = mix(vec4(0.03, 0.08, 0.25, 1.0), vec4(0.06, 0.18, 0.45, 1.0), warmth);
         } else if (elev < 0.0) {
-            // Shallow / reef zone
-            float shallowT = clamp((elev + 30.0) / 30.0, 0.0, 1.0);
-            vec4 shallowColor = mix(vec4(0.08, 0.2, 0.5, 1.0), vec4(0.1, 0.55, 0.65, 1.0), shallowT);
-            // Reef tints toward coral colors
+            // Shallow reef flat: turquoise, coral visible
+            float shallowT = clamp((elev + 15.0) / 15.0, 0.0, 1.0);
+            vec4 shallowColor = mix(vec4(0.06, 0.18, 0.45, 1.0), vec4(0.15, 0.6, 0.7, 1.0), shallowT);
+            // Coral tinting
             if (coralCover > 0.05) {
                 vec4 coralColor = mix(vec4(0.6, 0.4, 0.2, 1.0), vec4(0.9, 0.6, 0.3, 1.0), reefHealth);
                 shallowColor = mix(shallowColor, coralColor, coralCover * 0.6);
