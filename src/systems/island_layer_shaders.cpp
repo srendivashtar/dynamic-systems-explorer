@@ -1354,7 +1354,7 @@ void main() {
     // ── 3D RAY-MARCHED VIEW ──────────────────────────────────
     if (u_view3d == 1 && u_display_mode == 0) {
         // Camera setup: orbit around domain center
-        vec3 target = vec3(0.0, 0.01, 0.0); // look at island center (slightly above sea level)
+        vec3 target = vec3(u_center.x - 0.5, 0.01, u_center.y - 0.5); // look-at follows pan (WASD)
         float camX = sin(u_cam_orbit) * cos(u_cam_tilt) * u_cam_dist;
         float camY = sin(u_cam_tilt) * u_cam_dist;
         float camZ = cos(u_cam_orbit) * cos(u_cam_tilt) * u_cam_dist;

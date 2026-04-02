@@ -89,6 +89,7 @@ public:
 
     void onScroll(double xoff, double yoff, bool ctrl, bool shift, bool alt) override;
     void onDrag(double dx, double dy) override;
+    void onKeyPress(int key) override;
 
     void drawCustomUI();
 

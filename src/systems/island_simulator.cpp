@@ -748,6 +748,23 @@ void IslandSimulator::onDrag(double dx, double dy) {
     }
 }
 
+void IslandSimulator::onKeyPress(int key) {
+    if (!m_view3D) return;
+
+    float speed = 0.05f * m_camDist; // pan speed scales with zoom
+    float orbitRad = m_camOrbit * 3.14159265f / 180.0f;
+    // Forward/right in world XZ plane based on orbit angle
+    float fwdX = -std::sin(orbitRad);
+    float fwdZ = -std::cos(orbitRad);
+    float rightX = std::cos(orbitRad);
+    float rightZ = -std::sin(orbitRad);
+
+    if (key == 0x57) { m_centerX += fwdX * speed; m_centerY += fwdZ * speed; } // W
+    if (key == 0x53) { m_centerX -= fwdX * speed; m_centerY -= fwdZ * speed; } // S
+    if (key == 0x41) { m_centerX -= rightX * speed; m_centerY -= rightZ * speed; } // A
+    if (key == 0x44) { m_centerX += rightX * speed; m_centerY += rightZ * speed; } // D
+}
+
 // ── Custom UI ─────────────────────────────────────────────────
 
 void IslandSimulator::drawCustomUI() {
