@@ -1710,38 +1710,57 @@ void main() {
                 return;
             }
 
-            // Sky gradient: day/night/twilight
+            // Realistic tropical sky
             float skyT = clamp(rd.y * 2.0 + 0.3, 0.0, 1.0);
-            vec3 nightSkyL = vec3(0.02, 0.03, 0.06);
-            vec3 nightSkyH = vec3(0.01, 0.015, 0.04);
-            vec3 daySkyL = vec3(0.65, 0.72, 0.88);
-            vec3 daySkyH = vec3(0.3, 0.45, 0.8);
-            vec3 dawnSkyL = vec3(0.85, 0.5, 0.3);
-            vec3 dawnSkyH = vec3(0.5, 0.3, 0.5);
 
-            vec3 skyLow = mix(nightSkyL, daySkyL, dayFactor);
-            skyLow = mix(skyLow, dawnSkyL, twilightFactor);
-            vec3 skyHigh = mix(nightSkyH, daySkyH, dayFactor);
-            skyHigh = mix(skyHigh, dawnSkyH, twilightFactor);
-            vec3 skyColor = mix(skyLow, skyHigh, skyT);
+            // Base gradient: darker blue at zenith, lighter at horizon
+            vec3 daySkyZ = vec3(0.22, 0.38, 0.75);   // zenith: deep blue
+            vec3 daySkyH2 = vec3(0.55, 0.68, 0.88);  // horizon: pale blue
+            vec3 nightSkyZ = vec3(0.008, 0.012, 0.035);
+            vec3 nightSkyH2 = vec3(0.015, 0.02, 0.05);
+            vec3 dawnSkyZ = vec3(0.45, 0.3, 0.55);   // zenith: purple
+            vec3 dawnSkyH2 = vec3(0.95, 0.5, 0.25);  // horizon: orange
 
-            // Dawn/dusk warm glow near horizon
-            float horizonGlow = exp(-abs(rd.y) * 8.0);
-            skyColor = mix(skyColor, vec3(0.95, 0.45, 0.2), horizonGlow * twilightFactor * 0.6);
+            vec3 skyZ = mix(nightSkyZ, daySkyZ, dayFactor);
+            skyZ = mix(skyZ, dawnSkyZ, twilightFactor);
+            vec3 skyH2 = mix(nightSkyH2, daySkyH2, dayFactor);
+            skyH2 = mix(skyH2, dawnSkyH2, twilightFactor);
+            vec3 skyColor = mix(skyH2, skyZ, skyT);
 
-            // Sun disc (only when above horizon)
+            // Horizon haze: tropical humidity creates a bright band
+            float horizonBand = exp(-abs(rd.y) * 5.0);
+            vec3 hazeColor = mix(vec3(0.05, 0.06, 0.1), vec3(0.7, 0.75, 0.8), dayFactor);
+            hazeColor = mix(hazeColor, vec3(0.95, 0.55, 0.25), twilightFactor * 0.5);
+            skyColor = mix(skyColor, hazeColor, horizonBand * 0.4);
+
+            // Cirrus wisps in the sky (high-altitude cloud texture)
+            float cirrusNoise = licHash(rd.xz * 3.0 + float(u_tick) * 0.0001);
+            float cirrus2 = licHash(rd.xz * 8.0 + float(u_tick) * 0.00015 + 5.0);
+            float cirrusStr = cirrusNoise * cirrus2 * 2.0;
+            if (cirrusStr > 0.4 && rd.y > 0.1) {
+                float ciAlpha = (cirrusStr - 0.4) * 1.5;
+                ciAlpha *= clamp(rd.y * 3.0, 0.0, 1.0); // only above horizon
+                vec3 ciCol = mix(vec3(0.15, 0.18, 0.25), vec3(0.9, 0.9, 0.92), dayFactor);
+                skyColor = mix(skyColor, ciCol, clamp(ciAlpha * 0.3, 0.0, 0.2));
+            }
+
+            // Sun disc with realistic corona
             if (solar3d > 0.01) {
                 float sunDot = max(dot(rd, sunDir), 0.0);
-                skyColor += vec3(1.0, 0.95, 0.8) * pow(sunDot, 256.0) * 2.0 * solar3d;
-                skyColor += vec3(0.9, 0.6, 0.3) * pow(sunDot, 8.0) * 0.2 * solar3d;
+                // Bright core
+                skyColor += vec3(1.0, 0.98, 0.9) * pow(sunDot, 512.0) * 3.0 * solar3d;
+                // Inner corona (golden)
+                skyColor += vec3(1.0, 0.8, 0.4) * pow(sunDot, 32.0) * 0.4 * solar3d;
+                // Outer glow (diffuse atmospheric scattering)
+                skyColor += vec3(0.8, 0.5, 0.2) * pow(sunDot, 4.0) * 0.08 * solar3d;
             }
 
             // Moon disc at night
             if (dayFactor < 0.7) {
                 float moonDot = max(dot(rd, moonDir), 0.0);
                 float moonBright = 1.0 - dayFactor;
-                skyColor += vec3(0.7, 0.75, 0.9) * pow(moonDot, 512.0) * moonBright;
-                skyColor += vec3(0.12, 0.15, 0.22) * pow(moonDot, 16.0) * 0.1 * moonBright;
+                skyColor += vec3(0.8, 0.85, 1.0) * pow(moonDot, 512.0) * moonBright;
+                skyColor += vec3(0.1, 0.12, 0.2) * pow(moonDot, 16.0) * 0.15 * moonBright;
             }
 
             // Stars at night
