@@ -279,11 +279,22 @@ const float GRAVITY = 0.1;
 const float CORIOLIS = 0.00005;
 const float WIND_DRAG = 0.01;     // increased from 0.003 — wind changes should visibly affect currents
 const float PI = 3.14159265;
+const float TIDAL_PERIOD = 720.0;  // 12-hour tidal cycle in ticks (60s/tick)
+const float TIDAL_AMP = 1.5;       // tidal amplitude in meters
+const float WAVE_COUPLING = 0.15;  // neighbor coupling for wave propagation
+const float WAVE_DAMP = 0.97;      // wave height damping per step (gentler than 0.95)
 
 // Diurnal cycle: returns solar factor 0-1 (0=midnight, 1=noon)
 float solarFactor(int tick) {
     float timeOfDay = mod(float(tick) * 60.0, 86400.0); // seconds in day, 60s per tick
     return max(0.0, sin(timeOfDay / 86400.0 * 2.0 * PI - PI * 0.5));
+}
+
+// Simple hash for wave noise generation
+float oceanHash(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
 }
 
 void main() {
@@ -344,6 +355,27 @@ void main() {
     float stressU = WIND_DRAG * windU * windSpeed / max(depth, 1.0);
     float stressV = WIND_DRAG * windV * windSpeed / max(depth, 1.0);
 
+    // === TIDAL CYCLE ===
+    // Semi-diurnal tidal oscillation: 12-hour period at 60s per tick = 720 ticks
+    float tidalPhase = float(u_tick) * 2.0 * PI / TIDAL_PERIOD;
+    float tidal = TIDAL_AMP * sin(tidalPhase);
+
+    // Tidal current: oscillating velocity near the coast (depth < 30m)
+    // Strongest in shallow water, zero in deep ocean
+    float tidalShallowFactor = clamp(1.0 - depth / 30.0, 0.0, 1.0);
+    float tidalCurrentMag = 0.3 * sin(tidalPhase) * tidalShallowFactor;
+    // Neighbor depth for gradient
+    float depthL = eL < 0.0 ? -eL : 0.0;
+    float depthR = eR < 0.0 ? -eR : 0.0;
+    float depthD = eD < 0.0 ? -eD : 0.0;
+    float depthU = eU < 0.0 ? -eU : 0.0;
+    // Tidal current flows along isobaths (perpendicular to depth gradient)
+    vec2 depthGrad = vec2(depthR - depthL, depthU - depthD);
+    float depthGradLen = length(depthGrad);
+    vec2 tidalDir = depthGradLen > 0.01 ? vec2(-depthGrad.y, depthGrad.x) / depthGradLen : vec2(1.0, 0.0);
+    float tidalAccelU = tidalCurrentMag * tidalDir.x * 0.01;
+    float tidalAccelV = tidalCurrentMag * tidalDir.y * 0.01;
+
     // Thermal wind: SST gradient drives surface currents (warm water is lighter)
     float sstL = texture(u_ocean_prev, uv - vec2(texel.x, 0)).a;
     float sstR = texture(u_ocean_prev, uv + vec2(texel.x, 0)).a;
@@ -352,9 +384,9 @@ void main() {
     float thermalU = -0.001 * (sstR - sstL) / (2.0 * dx);
     float thermalV = -0.001 * (sstU - sstD) / (2.0 * dx);
 
-    // Momentum update (friction from uniform)
-    float du = (-GRAVITY * dhdx + stressU + thermalU - u_ocean_friction * u + CORIOLIS * v) * u_dt;
-    float dv = (-GRAVITY * dhdy + stressV + thermalV - u_ocean_friction * v - CORIOLIS * u) * u_dt;
+    // Momentum update (friction from uniform) + tidal forcing
+    float du = (-GRAVITY * dhdx + stressU + thermalU + tidalAccelU - u_ocean_friction * u + CORIOLIS * v) * u_dt;
+    float dv = (-GRAVITY * dhdy + stressV + thermalV + tidalAccelV - u_ocean_friction * v - CORIOLIS * u) * u_dt;
 
     float damping = 1.0 / (1.0 + u_ocean_friction * u_dt);
     u = (u + du) * damping;
@@ -364,7 +396,7 @@ void main() {
     u = clamp(u, -maxVel, maxVel);
     v = clamp(v, -maxVel, maxVel);
 
-    // Continuity
+    // === WAVE HEIGHT UPDATE WITH REFRACTION ===
     float uL = texture(u_ocean_prev, uv - vec2(texel.x, 0)).r;
     float uR = texture(u_ocean_prev, uv + vec2(texel.x, 0)).r;
     float vD = texture(u_ocean_prev, uv - vec2(0, texel.y)).g;
@@ -375,8 +407,21 @@ void main() {
     if (eU >= 0.0) vU = 0.0;
 
     float divergence = ((uR - uL) + (vU - vD)) / (2.0 * dx);
-    h -= depth * divergence * u_dt * 0.01; // reduced coupling coefficient
-    h *= 0.95; // strong damping to prevent blowup
+    float laplacianH = (hL + hR + hD + hU - 4.0 * h) / (dx * dx);
+    float cL2 = GRAVITY * min(depthL > 0.0 ? depthL : depth, 200.0);
+    float cR2 = GRAVITY * min(depthR > 0.0 ? depthR : depth, 200.0);
+    float cD2 = GRAVITY * min(depthD > 0.0 ? depthD : depth, 200.0);
+    float cU2 = GRAVITY * min(depthU > 0.0 ? depthU : depth, 200.0);
+    float cAvg = (cL2 + cR2 + cD2 + cU2) * 0.25;
+    float propagation = WAVE_COUPLING * cAvg * laplacianH * u_dt * u_dt;
+    float waveNoise = oceanHash(uv * 50.0 + vec2(float(u_tick) * 0.1, float(u_tick) * 0.07)) * 2.0 - 1.0;
+    float windWaveForcing = windSpeed * waveNoise * 0.001 * u_dt;
+    h -= depth * divergence * u_dt * 0.01;
+    h += propagation;
+    h += windWaveForcing;
+    float tidalWaveContrib = tidal * tidalShallowFactor;
+    h = mix(h, tidalWaveContrib, 0.02 * tidalShallowFactor);
+    h *= WAVE_DAMP;
     h = clamp(h, -10.0, 10.0);
 
     // SST evolution with diurnal cycle
@@ -393,6 +438,23 @@ void main() {
     float targetSST = baseSST + diurnalSwing * (solar - 0.5);
     // Wind cooling
     targetSST -= 0.3 * windSpeed * depthFactor;
+
+    // === UPWELLING-DRIVEN SST COOLING ===
+    // Detect seamount wall in the surface layer (steep bathymetry).
+    // Where the wall exists, cold nutrient-rich water from below cools SST.
+    float maxElevDiff = max(max(abs(elev - eL), abs(elev - eR)),
+                            max(abs(elev - eD), abs(elev - eU)));
+    float wallPresent = step(100.0, maxElevDiff);
+
+    // Proximity to the wall: use distance to coast as proxy
+    float coastD = distToCoast(px);
+    float nearWallFade = smoothstep(0.08, 0.0, coastD);
+
+    // Upwelling cooling: cold deep water (~12C mid-depth) mixes into surface
+    float midDepthTemp = 12.0;
+    float upwellCooling = wallPresent * max(sst - midDepthTemp, 0.0) * 0.02;
+    upwellCooling += nearWallFade * max(sst - midDepthTemp, 0.0) * 0.005;
+    targetSST -= upwellCooling;
 
     // Faster relaxation so temperature structure establishes quickly
     sst = mix(sst, targetSST, 0.05);
@@ -449,6 +511,13 @@ const float PI = 3.14159265;
 float solarFactor(int tick) {
     float timeOfDay = mod(float(tick) * 60.0, 86400.0);
     return max(0.0, sin(timeOfDay / 86400.0 * 2.0 * PI - PI * 0.5));
+}
+
+// Hash for thunderstorm cell noise
+float atmoSfcHash(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
 }
 
 void main() {
@@ -539,6 +608,48 @@ void main() {
         humidity -= excess * 0.2 * convFactor * u_dt;
     }
 
+    // ── THUNDERSTORM CELLS ───────────────────────────────────
+    // Over hot land during the day (high solar, high humidity),
+    // create localized convective bursts with intense rain and
+    // strong downdraft winds.
+    if (elev > 0.0 && solar > 0.5 && humidity > 0.45) {
+        // Cell noise: discrete thunderstorm cells that evolve over time
+        float cellScale = 8.0; // ~2.5km cells in 20km domain
+        vec2 cellCoord = floor(uv * cellScale);
+
+        // Time-varying cell activation: cells pulse on/off over ~30 ticks
+        float cellSeed = atmoSfcHash(cellCoord * 7.13 + vec2(0.31, 0.97));
+        float cellPhase = cellSeed * 100.0 + float(u_tick) * 0.1;
+        float cellActive = max(0.0, sin(cellPhase) - 0.6) / 0.4;
+
+        // Conditions: strong daytime heating + humid air
+        float heatStr = clamp((solar - 0.5) * 2.0, 0.0, 1.0);
+        float moistStr = clamp((humidity - 0.45) / 0.35, 0.0, 1.0);
+        float stormStr = cellActive * heatStr * moistStr;
+
+        if (stormStr > 0.01) {
+            // Intense localized rain: dump humidity rapidly
+            float burstRain = stormStr * 0.5;
+            humidity -= burstRain * u_dt;
+
+            // Downdraft: strong outflow wind radiating from cell center
+            vec2 cellCenter = (cellCoord + vec2(0.5)) / cellScale;
+            vec2 offset = uv - cellCenter;
+            float dist = length(offset);
+            float outflowRadius = 0.5 / cellScale;
+
+            if (dist < outflowRadius && dist > 0.001) {
+                vec2 outflowDir = offset / dist;
+                float outflowStr = stormStr * 4.0 * (1.0 - dist / outflowRadius);
+                windU += outflowDir.x * outflowStr;
+                windV += outflowDir.y * outflowStr;
+            }
+
+            // Pressure drop under the storm cell
+            pressure -= stormStr * 2.0 * u_dt;
+        }
+    }
+
     humidity = clamp(humidity, 0.0, 1.0);
 
     // Pressure: relax toward thermal equilibrium (no explicit wave equation — too unstable)
@@ -587,6 +698,7 @@ const float DIFFUSION_T = 0.001;  // thermal diffusion coefficient
 const float DIFFUSION_S = 0.0005; // salinity diffusion coefficient
 const float VERT_MIX = 0.0002;   // vertical mixing rate
 const float DENSITY_COEFF = 0.01; // geostrophic flow from density gradient
+const float UPWELLING_MIX_MULT = 10.0; // vertical mixing boost at seamount wall
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -623,6 +735,8 @@ void main() {
     // Read surface SST for vertical mixing
     vec4 surfData = texture(u_ocean_surface, uv);
     float sst = surfData.a;
+    float surfU = surfData.r;
+    float surfV = surfData.g;
 
     // Read deep layer temperature for vertical mixing
     vec4 deepData = texture(u_ocean_deep, uv);
@@ -648,6 +762,36 @@ void main() {
     if (eR >= 0.0 || (-eR) <= 50.0) { tR = temp; sR = sal; }
     if (eD >= 0.0 || (-eD) <= 50.0) { tD = temp; sD = sal; }
     if (eU >= 0.0 || (-eU) <= 50.0) { tU = temp; sU = sal; }
+
+    // === SEAMOUNT WALL UPWELLING DETECTION ===
+    // Detect steep bathymetry: elevation difference > 100m with any neighbor
+    // means we are at or near the vertical wall.  When current hits the wall
+    // the horizontal flow is deflected upward, dramatically increasing
+    // vertical mixing (cold nutrient-rich deep water pushed to surface).
+    float depthL = eL < 0.0 ? -eL : 0.0;
+    float depthR = eR < 0.0 ? -eR : 0.0;
+    float depthD = eD < 0.0 ? -eD : 0.0;
+    float depthU = eU < 0.0 ? -eU : 0.0;
+
+    float maxElevDiff = max(max(abs(elev - eL), abs(elev - eR)),
+                            max(abs(elev - eD), abs(elev - eU)));
+    float isWall = step(100.0, maxElevDiff); // 1.0 if any neighbor differs by >100m
+
+    // Bathymetry gradient: points from shallow toward deep
+    vec2 bathGrad = vec2(depthR - depthL, depthU - depthD);
+    float bathGradLen = length(bathGrad);
+    vec2 wallNormal = bathGradLen > 0.001 ? bathGrad / bathGradLen : vec2(0.0);
+
+    // Current impinging on wall: dot(current, -wallNormal) > 0 means flow toward wall
+    vec2 currentVec = vec2(surfU, surfV);
+    float impingement = max(dot(currentVec, -wallNormal), 0.0);
+    float impingeFactor = clamp(impingement * 5.0, 0.0, 1.0);
+
+    // Upwelling strength: wall present AND current hitting it
+    float upwellStr = isWall * impingeFactor;
+
+    // Effective vertical mixing rate: boosted 10x at wall upwelling sites
+    float vertMixRate = VERT_MIX * (1.0 + (UPWELLING_MIX_MULT - 1.0) * upwellStr);
 
     // Density proxy: rho ~ -alpha*T + beta*S (simplified linear equation of state)
     float alpha = 0.0002; // thermal expansion
@@ -686,9 +830,11 @@ void main() {
     temp += DIFFUSION_T * lapT * u_dt;
 
     // Temperature: vertical mixing with surface and deep
-    temp += VERT_MIX * (sst - temp) * u_dt;
+    // At upwelling sites the boosted vertMixRate pushes cold mid-depth
+    // water toward the surface (and pulls surface warmth down).
+    temp += vertMixRate * (sst - temp) * u_dt;
     if (depth > 200.0) {
-        temp += VERT_MIX * 0.5 * (deepTemp - temp) * u_dt;
+        temp += vertMixRate * 0.5 * (deepTemp - temp) * u_dt;
     }
     temp = clamp(temp, 2.0, 30.0);
 
@@ -944,6 +1090,42 @@ void main() {
     // Cloud decay (evaporation of cloud droplets)
     clouds -= CLOUD_DECAY * clouds * u_dt;
 
+    // ── SQUALL LINES ─────────────────────────────────────────
+    // When moisture is high and wind convergence is strong,
+    // create organized bands of intense cloud that propagate
+    // along the wind direction.
+
+    // Compute wind convergence (negative divergence) from surface layer
+    float surfUL = texture(u_atmo_surface, uv - vec2(texel.x, 0)).r;
+    float surfUR = texture(u_atmo_surface, uv + vec2(texel.x, 0)).r;
+    float surfVD = texture(u_atmo_surface, uv - vec2(0, texel.y)).g;
+    float surfVU = texture(u_atmo_surface, uv + vec2(0, texel.y)).g;
+    float convergence = -((surfUR - surfUL) + (surfVU - surfVD)) / (2.0 * dx);
+
+    // Squall trigger: strong convergence + high mid-level moisture
+    if (convergence > 0.0001 && moisture > 0.55) {
+        // Intensity scales with both moisture and convergence
+        float squallStr = clamp(convergence * 5000.0, 0.0, 1.0)
+                        * clamp((moisture - 0.55) / 0.3, 0.0, 1.0);
+
+        // Organized band pattern: wave along the perpendicular to wind
+        float windSpeed = length(vec2(windU, windV));
+        vec2 windDir = (windSpeed > 0.01) ? vec2(windU, windV) / windSpeed : vec2(1.0, 0.0);
+        vec2 perpDir = vec2(-windDir.y, windDir.x);
+
+        // Propagating wave bands perpendicular to wind
+        float bandPhase = dot(uv, perpDir) * 30.0 + float(u_tick) * 0.02;
+        float bandPattern = max(0.0, sin(bandPhase));
+        bandPattern *= bandPattern; // sharpen the bands
+
+        // Add squall cloud bands
+        float squallCloud = squallStr * bandPattern * 0.4;
+        clouds += squallCloud * u_dt;
+
+        // Squall lines consume moisture as they produce intense cloud
+        moisture -= squallCloud * 0.3 * u_dt;
+    }
+
     moisture = clamp(moisture, 0.0, 1.0);
     clouds = clamp(clouds, 0.0, 1.0);
 
@@ -958,6 +1140,7 @@ std::string buildAtmoUpperShaderBody() {
     return R"(
 uniform sampler2D u_atmo_upper_prev; // previous upper atmosphere state
 uniform sampler2D u_atmo_mid;        // mid-level atmosphere
+// NOTE: mid-level moisture used as proxy for warm SST (cyclone trigger)
 uniform float u_dt;
 uniform int u_tick;
 
@@ -965,6 +1148,7 @@ const float FRICTION = 0.01;        // heavy damping — slow evolution
 const float CORIOLIS = 0.00005;
 const float PRESSURE_RELAX = 0.0005; // rate of relaxation toward pattern
 const float TEMP_RELAX = 0.0002;
+const float CYCLONE_MOISTURE_THRESH = 0.6; // mid-level moisture for cyclogenesis
 
 // Simple hash for noise pattern (matches terrain shader)
 float upperHash(vec2 p) {
@@ -1058,6 +1242,44 @@ void main() {
     vec4 midData = texture(u_atmo_mid, uv);
     windU += 0.0001 * (midData.r - windU) * u_dt;
     windV += 0.0001 * (midData.g - windV) * u_dt;
+
+    // ── TROPICAL CYCLONE FORMATION ───────────────────────────
+    // When mid-level moisture is high (proxy for warm SST / deep convection)
+    // and a low-pressure cell exists, amplify cyclonic rotation.
+    // midData already read above: .b = moisture, .a = clouds
+    float midMoisture = midData.b;
+    float elev = elevation(px);
+
+    if (elev < 0.0 && midMoisture > CYCLONE_MOISTURE_THRESH) {
+        float pressureDeficit = max(0.0, 500.0 - pressure);
+
+        // Moisture warmth factor: stronger as moisture exceeds threshold
+        float warmth = clamp((midMoisture - CYCLONE_MOISTURE_THRESH) / 0.3, 0.0, 1.0);
+
+        // Cyclone intensity: proportional to moisture * existing low pressure
+        float cycloneStr = warmth * clamp(pressureDeficit / 10.0, 0.0, 1.0);
+
+        // Use pressure gradient as proxy for radial direction from low center
+        vec2 radial = normalize(vec2(dpdx, dpdy) + vec2(0.0001));
+        float radialDist = length(vec2(dpdx, dpdy)) * dx * 50.0;
+        radialDist = clamp(radialDist, 0.0, 1.0);
+
+        // Tangential (cyclonic) direction: rotate radial 90 deg CCW
+        vec2 tangential = vec2(-radial.y, radial.x);
+
+        // Spiral inflow: mostly tangential with some inward component
+        vec2 spiralWind = tangential * 8.0 - radial * 2.0;
+
+        // Eyewall profile: strongest at moderate radius
+        float eyewallProfile = radialDist * exp(1.0 - radialDist);
+        float cycloneForce = cycloneStr * eyewallProfile * 0.15;
+
+        windU += spiralWind.x * cycloneForce * u_dt;
+        windV += spiralWind.y * cycloneForce * u_dt;
+
+        // Deepen pressure in the core
+        pressure -= 0.5 * cycloneStr * (1.0 - radialDist) * u_dt;
+    }
 
     // Clamp wind
     windU = clamp(windU, -30.0, 30.0);
@@ -1168,6 +1390,13 @@ float licHash(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * vec3(443.897, 441.423, 437.195));
     p3 += dot(p3, p3.yzx + 19.19);
     return fract((p3.x + p3.y) * p3.z);
+}
+
+// ── Diurnal solar factor (matches atmo surface shader) ────────
+const float PI = 3.14159265;
+float solarFactor(int tick) {
+    float timeOfDay = mod(float(tick) * 60.0, 86400.0);
+    return max(0.0, sin(timeOfDay / 86400.0 * 2.0 * PI - PI * 0.5));
 }
 
 // ── Line Integral Convolution ─────────────────────────────────
@@ -1375,54 +1604,100 @@ void main() {
         // Ray march
         RayHit hit = marchRay(camPos, rd);
 
+        // ── DAY/NIGHT LIGHTING SETUP ────────────────────────────
+        float solar3d = solarFactor(u_tick);
+
+        // Sun orbits; height controlled by solar factor
+        float sunElev = solar3d * 1.2 - 0.1;
+        float timeAngle = float(u_tick) * 0.004;
+        vec3 sunDir = normalize(vec3(
+            cos(timeAngle) * cos(sunElev),
+            sin(sunElev),
+            sin(timeAngle) * cos(sunElev)
+        ));
+        // Moon: opposite side
+        vec3 moonDir = normalize(vec3(-sunDir.x, max(0.1, -sunDir.y + 0.3), -sunDir.z));
+
+        // Blend factors
+        float dayFactor = smoothstep(0.0, 0.25, solar3d);
+        float twilightFactor = smoothstep(0.0, 0.15, solar3d)
+                             * (1.0 - smoothstep(0.15, 0.35, solar3d));
+
+        // Fog color shifts with time of day
+        vec3 fogColor3d = mix(vec3(0.05, 0.06, 0.1), vec3(0.6, 0.68, 0.8), dayFactor);
+        fogColor3d = mix(fogColor3d, vec3(0.7, 0.5, 0.35), twilightFactor * 0.5);
+
         if (!hit.hitTerrain && !hit.hitWater) {
-            // Check if ray hits infinite ocean plane (y=0) beyond the simulated domain
+            // Check if ray hits infinite ocean plane beyond domain
             if (rd.y < -0.001 && camPos.y > 0.0) {
                 float tOcean = -camPos.y / rd.y;
                 vec3 oceanHitPos = camPos + rd * tOcean;
 
-                // Infinite ocean: deep blue, getting lighter near horizon
-                float oceanDist = length(oceanHitPos.xz);
                 float horizonFade = clamp(tOcean / 6.0, 0.0, 1.0);
-                vec3 oceanColor = mix(vec3(0.03, 0.08, 0.22), vec3(0.4, 0.5, 0.65), horizonFade);
+                vec3 dayOcean = mix(vec3(0.03, 0.08, 0.22), vec3(0.4, 0.5, 0.65), horizonFade);
+                vec3 nightOcean = mix(vec3(0.005, 0.01, 0.03), vec3(0.02, 0.03, 0.06), horizonFade);
+                vec3 oceanColor = mix(nightOcean, dayOcean, dayFactor);
 
-                // Subtle wave texture
                 float waveNoise = licHash(oceanHitPos.xz * 5.0 + float(u_tick) * 0.002);
-                oceanColor += vec3(0.02) * waveNoise;
+                oceanColor += vec3(0.02) * waveNoise * dayFactor;
 
-                // Sun glint on distant ocean
-                float timeAngle = float(u_tick) * 0.004;
-                vec3 sunDir2 = normalize(vec3(-0.5 + 0.2 * cos(timeAngle), 0.8, -0.3));
-                vec3 halfDir2 = normalize(sunDir2 + normalize(-rd));
+                // Sun/moon glint
+                vec3 glintDir = (dayFactor > 0.3) ? sunDir : moonDir;
+                vec3 halfDir2 = normalize(glintDir + normalize(-rd));
                 float glint = pow(max(dot(vec3(0,1,0), halfDir2), 0.0), 256.0);
-                oceanColor += vec3(1.0, 0.9, 0.7) * glint * 0.3;
+                vec3 glintCol = mix(vec3(0.15, 0.18, 0.3), vec3(1.0, 0.9, 0.7), dayFactor);
+                oceanColor += glintCol * glint * mix(0.08, 0.3, dayFactor);
 
-                // Fog at distance
-                oceanColor = mix(oceanColor, vec3(0.6, 0.68, 0.8), horizonFade * 0.7);
-
+                oceanColor = mix(oceanColor, fogColor3d, horizonFade * 0.7);
                 imageStore(outTex, px, vec4(oceanColor, 1.0));
                 return;
             }
 
-            // Sky gradient
+            // Sky gradient: day/night/twilight
             float skyT = clamp(rd.y * 2.0 + 0.3, 0.0, 1.0);
-            vec3 skyLow = vec3(0.65, 0.72, 0.88);
-            vec3 skyHigh = vec3(0.3, 0.45, 0.8);
-            float timeAngle = float(u_tick) * 0.004;
-            float sunsetFactor = max(0.0, -rd.y + 0.1) * max(0.0, cos(timeAngle));
-            vec3 skyColor = mix(skyLow, skyHigh, skyT);
-            skyColor = mix(skyColor, vec3(0.95, 0.55, 0.3), sunsetFactor * 0.3);
+            vec3 nightSkyL = vec3(0.02, 0.03, 0.06);
+            vec3 nightSkyH = vec3(0.01, 0.015, 0.04);
+            vec3 daySkyL = vec3(0.65, 0.72, 0.88);
+            vec3 daySkyH = vec3(0.3, 0.45, 0.8);
+            vec3 dawnSkyL = vec3(0.85, 0.5, 0.3);
+            vec3 dawnSkyH = vec3(0.5, 0.3, 0.5);
 
-            // Sun disc
-            vec3 sunDir2 = normalize(vec3(-0.5 + 0.2 * cos(timeAngle), 0.6, -0.3 + 0.2 * sin(timeAngle)));
-            float sunDot = max(dot(rd, sunDir2), 0.0);
-            skyColor += vec3(1.0, 0.9, 0.7) * pow(sunDot, 256.0) * 2.0; // bright disc
-            skyColor += vec3(0.8, 0.6, 0.3) * pow(sunDot, 8.0) * 0.15;  // glow
+            vec3 skyLow = mix(nightSkyL, daySkyL, dayFactor);
+            skyLow = mix(skyLow, dawnSkyL, twilightFactor);
+            vec3 skyHigh = mix(nightSkyH, daySkyH, dayFactor);
+            skyHigh = mix(skyHigh, dawnSkyH, twilightFactor);
+            vec3 skyColor = mix(skyLow, skyHigh, skyT);
+
+            // Dawn/dusk warm glow near horizon
+            float horizonGlow = exp(-abs(rd.y) * 8.0);
+            skyColor = mix(skyColor, vec3(0.95, 0.45, 0.2), horizonGlow * twilightFactor * 0.6);
+
+            // Sun disc (only when above horizon)
+            if (solar3d > 0.01) {
+                float sunDot = max(dot(rd, sunDir), 0.0);
+                skyColor += vec3(1.0, 0.95, 0.8) * pow(sunDot, 256.0) * 2.0 * solar3d;
+                skyColor += vec3(0.9, 0.6, 0.3) * pow(sunDot, 8.0) * 0.2 * solar3d;
+            }
+
+            // Moon disc at night
+            if (dayFactor < 0.7) {
+                float moonDot = max(dot(rd, moonDir), 0.0);
+                float moonBright = 1.0 - dayFactor;
+                skyColor += vec3(0.7, 0.75, 0.9) * pow(moonDot, 512.0) * moonBright;
+                skyColor += vec3(0.12, 0.15, 0.22) * pow(moonDot, 16.0) * 0.1 * moonBright;
+            }
+
+            // Stars at night
+            if (dayFactor < 0.3) {
+                float starN = licHash(rd.xz * 500.0 + rd.y * 200.0);
+                float starB = (1.0 - dayFactor / 0.3) * step(0.985, starN);
+                skyColor += vec3(0.8, 0.85, 1.0) * starB * 0.6;
+            }
 
             imageStore(outTex, px, vec4(skyColor, 1.0));
             return;
         }
-
+)" R"(
         // Get UV on terrain grid
         vec2 uv = clamp(hit.uv, vec2(0.001), vec2(0.999));
         vec4 terrain = texture(u_terrain, uv);
@@ -1436,11 +1711,12 @@ void main() {
         float hU = worldHeight(uv + vec2(0, texelSize));
         vec3 normal = normalize(vec3(hL - hR, 2.0 * texelSize, hD - hU));
 
-        // Sun direction
-        float timeAngle = float(u_tick) * 0.004;
-        vec3 sunDir = normalize(vec3(-0.5 + 0.2 * cos(timeAngle), 0.8, -0.3 + 0.2 * sin(timeAngle)));
-        float diffuse = max(dot(normal, sunDir), 0.0);
-        float lighting = 0.3 + 0.7 * diffuse;
+        // Day/night lighting: sun + moon blend
+        float sunDiffuse = max(dot(normal, sunDir), 0.0);
+        float moonDiffuse = max(dot(normal, moonDir), 0.0);
+        float dayLight = 0.3 + 0.7 * sunDiffuse;
+        float nightLight = 0.05 + 0.12 * moonDiffuse;
+        float lighting = mix(nightLight, dayLight, dayFactor);
 
         // Read simulation layers at hit point
         vec4 oceanSfc = texture(u_ocean_sfc, uv);
@@ -1473,6 +1749,43 @@ void main() {
                 vec3 coral = mix(vec3(0.5, 0.35, 0.2), vec3(0.85, 0.55, 0.25), reefHealth);
                 float transparency = clamp(1.0 - depth / 15.0, 0.0, 0.7);
                 color = mix(color, coral, transparency * coralCover);
+            }
+
+            // ── Sediment plume where rivers meet ocean ──
+            // Sample nearby land soil for sediment discharge
+            // Check neighbors for land cells with high sediment (river mouths)
+            {
+                float plumeStr = 0.0;
+                float texSz = 1.0 / float(u_grid_res);
+                for (int pdy = -2; pdy <= 2; pdy++) {
+                    for (int pdx = -2; pdx <= 2; pdx++) {
+                        vec2 nbrUV = uv + vec2(float(pdx), float(pdy)) * texSz;
+                        if (nbrUV.x < 0.0 || nbrUV.x > 1.0 || nbrUV.y < 0.0 || nbrUV.y > 1.0) continue;
+                        float nbrElev = texture(u_terrain, nbrUV).r;
+                        if (nbrElev >= 0.0) {
+                            // Land neighbor -- check its sediment (flow accumulation)
+                            vec4 nbrSoil = texture(u_soil_layer, nbrUV);
+                            float nbrSed = nbrSoil.a;
+                            float nbrMoist = nbrSoil.r;
+                            if (nbrSed > 0.25 && nbrMoist > 0.3) {
+                                float dist = length(vec2(float(pdx), float(pdy)));
+                                float falloff = 1.0 / (1.0 + dist);
+                                plumeStr += nbrSed * falloff;
+                            }
+                        }
+                    }
+                }
+                // Also check sediment at the water cell itself (carried from land by advection)
+                float localSed = soilData.a;
+                plumeStr += localSed * 2.0;
+
+                if (plumeStr > 0.05 && depth < 50.0) {
+                    // Brown sediment plume, stronger in shallows
+                    float depthFade = clamp(1.0 - depth / 50.0, 0.0, 1.0);
+                    float plumeAlpha = clamp(plumeStr * depthFade * 0.4, 0.0, 0.6);
+                    vec3 plumeColor = mix(vec3(0.45, 0.35, 0.18), vec3(0.6, 0.45, 0.2), licHash(uv * 60.0));
+                    color = mix(color, plumeColor, plumeAlpha);
+                }
             }
 
             // Specular highlight
@@ -1512,6 +1825,21 @@ void main() {
                 color = mix(color, vegColor, clamp(floraDensity * 1.8, 0.0, 0.85));
             }
 
+            // ── River channels ──
+            // Soil channel A = accumulated flow (sediment/drainage)
+            // Soil channel R = moisture. River where both are high.
+            float soilSediment3d = soilData.a;
+            float soilMoist3d = soilData.r;
+            if (soilSediment3d > 0.25 && soilMoist3d > 0.3) {
+                // River intensity based on flow accumulation
+                float riverStr = clamp((soilSediment3d - 0.25) * 3.0, 0.0, 1.0);
+                // Darker, bluer water for stronger rivers
+                vec3 riverColor = mix(vec3(0.15, 0.30, 0.42), vec3(0.08, 0.18, 0.35), riverStr);
+                // Slight animation shimmer
+                riverColor += vec3(0.02) * licHash(uv * 150.0 + float(u_tick) * 0.01);
+                color = mix(color, riverColor, clamp(riverStr * 0.85, 0.0, 0.85));
+            }
+
             // Soil moisture
             float soilM = soilData.r;
             if (soilM > 0.1) color *= mix(1.0, 0.8, clamp(soilM, 0.0, 0.2));
@@ -1521,29 +1849,76 @@ void main() {
         }
 
 )" R"(
-        // Cloud shadow on surface (from cloud data at this UV)
+        // Dawn/dusk color temperature tint on surfaces
+        if (twilightFactor > 0.01) {
+            color = mix(color, color * vec3(1.15, 0.85, 0.7), twilightFactor * 0.35);
+        }
+
+        // Night blue tint on surfaces
+        if (dayFactor < 0.9) {
+            vec3 nightTint = color * vec3(0.4, 0.5, 0.8);
+            color = mix(nightTint, color, dayFactor);
+        }
+
+        // Cloud shadow on surface
         if (cloudDensity > 0.03) {
             color *= 1.0 - clamp(cloudDensity * 0.4, 0.0, 0.3);
         }
 
-        // Distance fog
+        // Distance fog (day/night aware)
         float fogT = clamp(hit.dist / 3.0, 0.0, 0.5);
-        vec3 fogColor = vec3(0.6, 0.68, 0.8);
-        color = mix(color, fogColor, fogT);
+        color = mix(color, fogColor3d, fogT);
+
+)" R"(
+        // ── VALLEY FOG at dawn ──────────────────────────────────
+        // Translucent fog in low-elevation areas where humidity is high
+        float fogBaseH = 0.0;
+        float fogTopH = 100.0 / DOMAIN_SIZE * u_cam_height * 10.0;
+
+        if (solar3d < 0.35 && rd.y != 0.0) {
+            float tFogEntry = (fogBaseH - camPos.y) / rd.y;
+            float tFogExit  = (fogTopH - camPos.y) / rd.y;
+            if (tFogEntry > tFogExit) { float tmp = tFogEntry; tFogEntry = tFogExit; tFogExit = tmp; }
+            tFogEntry = max(tFogEntry, 0.0);
+            tFogExit  = min(tFogExit, hit.dist);
+
+            if (tFogExit > tFogEntry) {
+                float fogAccum = 0.0;
+                int fogSteps = 6;
+                float fogDts = (tFogExit - tFogEntry) / float(fogSteps);
+                for (int fi = 0; fi < fogSteps; fi++) {
+                    float tf = tFogEntry + (float(fi) + 0.5) * fogDts;
+                    vec3 fp = camPos + rd * tf;
+                    vec2 fuv = fp.xz + vec2(0.5);
+                    if (fuv.x > 0.0 && fuv.x < 1.0 && fuv.y > 0.0 && fuv.y < 1.0) {
+                        float humid = texture(u_atmo_sfc, fuv).b;
+                        float fogElev = texture(u_terrain, fuv).r;
+                        if (humid > 0.5 && fogElev >= 0.0 && fogElev < 100.0) {
+                            float humidStr = clamp((humid - 0.5) * 2.0, 0.0, 1.0);
+                            float elevStr = 1.0 - clamp(fogElev / 100.0, 0.0, 1.0);
+                            float dawnStr = 1.0 - clamp(solar3d / 0.35, 0.0, 1.0);
+                            float fn = licHash(fuv * 12.0 + fp.y * 30.0 + float(u_tick) * 0.0003);
+                            float fogDen = humidStr * elevStr * dawnStr * (0.4 + 0.6 * fn);
+                            fogAccum += fogDen * fogDts * 20.0;
+                        }
+                    }
+                }
+                fogAccum = clamp(fogAccum, 0.0, 0.7);
+                vec3 valleyFogCol = mix(vec3(0.7, 0.72, 0.78), vec3(0.85, 0.82, 0.75), twilightFactor);
+                color = mix(color, valleyFogCol, fogAccum);
+            }
+        }
 
         // ── VOLUMETRIC CLOUDS along the ray ──────────────────
-        // Cloud layer sits at a fixed altitude band above the terrain
-        float cloudBaseH = 0.04 * u_cam_height * 10.0;  // ~800m scaled
-        float cloudTopH  = 0.06 * u_cam_height * 10.0;  // ~1200m scaled
+        float cloudBaseH = 0.04 * u_cam_height * 10.0;
+        float cloudTopH  = 0.06 * u_cam_height * 10.0;
 
-        // Check if ray passes through cloud band
-        // March a few steps through the cloud altitude band
         if (rd.y != 0.0) {
             float tCloudEntry = (cloudBaseH - camPos.y) / rd.y;
             float tCloudExit  = (cloudTopH - camPos.y) / rd.y;
             if (tCloudEntry > tCloudExit) { float tmp = tCloudEntry; tCloudEntry = tCloudExit; tCloudExit = tmp; }
             tCloudEntry = max(tCloudEntry, 0.0);
-            tCloudExit  = min(tCloudExit, hit.dist); // don't render clouds behind terrain
+            tCloudExit  = min(tCloudExit, hit.dist);
 
             if (tCloudExit > tCloudEntry) {
                 float cloudAccum = 0.0;
@@ -1555,16 +1930,19 @@ void main() {
                     vec2 cuv = cp.xz + vec2(0.5);
                     if (cuv.x > 0.0 && cuv.x < 1.0 && cuv.y > 0.0 && cuv.y < 1.0) {
                         float cd = texture(u_atmo_mid_layer, cuv).a;
-                        // Add noise for 3D cloud shape
                         float cn = licHash(cuv * 15.0 + float(u_tick) * 0.0005 + cp.y * 50.0);
                         cd *= (0.5 + 0.8 * cn);
                         cloudAccum += cd * cloudDt * 15.0;
                     }
                 }
                 cloudAccum = clamp(cloudAccum, 0.0, 0.8);
-                vec3 cloudCol = vec3(0.95, 0.95, 0.98);
-                // Sunlit clouds
-                cloudCol += vec3(0.05, 0.03, 0.01) * max(dot(sunDir, vec3(0,1,0)), 0.0);
+                // Cloud color: white day, grey-blue night, pink at dawn
+                vec3 dayCloud = vec3(0.95, 0.95, 0.98)
+                    + vec3(0.05, 0.03, 0.01) * max(dot(sunDir, vec3(0,1,0)), 0.0);
+                vec3 nightCloud = vec3(0.1, 0.12, 0.18);
+                vec3 dawnCloud = vec3(0.95, 0.65, 0.45);
+                vec3 cloudCol = mix(nightCloud, dayCloud, dayFactor);
+                cloudCol = mix(cloudCol, dawnCloud, twilightFactor * 0.6);
                 color = mix(color, cloudCol, cloudAccum);
             }
         }
@@ -1703,6 +2081,36 @@ void main() {
                 waterColor = mix(waterColor, vec3(0.3, 0.7, 0.8), clamp(pelagicDensity * 0.2, 0.0, 0.1));
             }
 
+            // ── Sediment plume from river discharge (2D) ──
+            if (depth < 50.0) {
+                float plumeStr2d = 0.0;
+                float texSz2d = 1.0 / float(u_grid_res);
+                // Check nearby cells for land with high sediment/flow
+                for (int pdy2 = -2; pdy2 <= 2; pdy2++) {
+                    for (int pdx2 = -2; pdx2 <= 2; pdx2++) {
+                        vec2 nbrUV2 = uv + vec2(float(pdx2), float(pdy2)) * texSz2d;
+                        if (nbrUV2.x < 0.0 || nbrUV2.x > 1.0 || nbrUV2.y < 0.0 || nbrUV2.y > 1.0) continue;
+                        float nbrElev2 = texture(u_terrain, nbrUV2).r;
+                        if (nbrElev2 >= 0.0) {
+                            vec4 nbrSoil2 = texture(u_soil_layer, nbrUV2);
+                            if (nbrSoil2.a > 0.25 && nbrSoil2.r > 0.3) {
+                                float dist2 = length(vec2(float(pdx2), float(pdy2)));
+                                plumeStr2d += nbrSoil2.a / (1.0 + dist2);
+                            }
+                        }
+                    }
+                }
+                // Also local soil sediment (if any leaked into ocean cell)
+                plumeStr2d += soilData.a * 2.0;
+
+                if (plumeStr2d > 0.05) {
+                    float depthFade2d = clamp(1.0 - depth / 50.0, 0.0, 1.0);
+                    float plumeAlpha2d = clamp(plumeStr2d * depthFade2d * 0.4, 0.0, 0.55);
+                    vec3 plumeCol2d = mix(vec3(0.45, 0.35, 0.18), vec3(0.6, 0.45, 0.2), licHash(uv * 60.0));
+                    waterColor = mix(waterColor, plumeCol2d, plumeAlpha2d);
+                }
+            }
+
             color = vec4(waterColor, 1.0);
 
         // ── LAND ─────────────────────────────────────────────
@@ -1758,6 +2166,15 @@ void main() {
                 vegColor = mix(vec3(dot(vegColor, vec3(0.3, 0.6, 0.1))), vegColor, healthSat);
 
                 landColor = mix(landColor, vegColor, clamp(floraDensity * 1.8, 0.0, 0.85));
+            }
+
+            // ── River channels (2D top-down) ──
+            float soilSed2d = soilData.a;
+            if (soilSed2d > 0.25 && soilMoisture > 0.3) {
+                float riverStr2d = clamp((soilSed2d - 0.25) * 3.0, 0.0, 1.0);
+                vec3 riverCol2d = mix(vec3(0.12, 0.28, 0.45), vec3(0.06, 0.15, 0.32), riverStr2d);
+                riverCol2d += vec3(0.015) * licHash(uv * 150.0 + float(u_tick) * 0.008);
+                landColor = mix(landColor, riverCol2d, clamp(riverStr2d * 0.85, 0.0, 0.85));
             }
 
             // Soil moisture darkens subtly
@@ -1893,6 +2310,14 @@ const float ROOT_FACTOR        = 3.0;     // flora root erosion resistance multi
 const float SEDIMENT_TRANSPORT = 0.4;
 const float ADVECT_SPEED       = 0.02;    // reduced from 0.5 — was draining moisture off island
 
+// ── River / drainage network constants ──
+const float FLOW_ACCUM_RATE    = 0.15;    // rate at which flow accumulates from uphill neighbors
+const float RIVER_THRESHOLD    = 0.25;    // accumulated flow above this = river cell
+const float RIVER_MOISTURE_BOOST = 0.02;  // moisture added to river cells per tick
+const float RIVER_EROSION_MULT = 3.0;     // erosion multiplier in river channels
+const float RIVER_SEDIMENT_RATE = 0.005;  // extra sediment picked up by river flow
+const float COASTAL_SEDIMENT_BOOST = 2.0; // sediment amplification at coast for plume visibility
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= u_grid_res || px.y >= u_grid_res) return;
@@ -1992,6 +2417,58 @@ void main() {
     moisture += (fluxX + fluxY) * u_dt;
     moisture = clamp(moisture, 0.0, 1.0);
 
+    // ── Flow accumulation (river drainage network) ──
+    // Each cell receives flow from uphill neighbors proportional to slope.
+    // Accumulated flow in the sediment channel (A) represents the drainage network.
+
+    float flowSpeed = length(vec2(flowU, flowV));
+
+    // Gather flow contributions from 8 neighbors (D8 flow accumulation)
+    float flowAccum = sediment; // carry forward previous accumulation (with decay)
+    flowAccum *= 0.95;          // slight decay so rivers don't grow unbounded
+
+    // Add rainfall contribution as source term
+    flowAccum += rainAmount * 0.5 * u_dt;
+
+    // Receive flow from each neighbor if that neighbor is higher (flows toward us)
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx2 = -1; dx2 <= 1; dx2++) {
+            if (dx2 == 0 && dy == 0) continue;
+            ivec2 np = px + ivec2(dx2, dy);
+            if (np.x < 0 || np.x >= u_grid_res || np.y < 0 || np.y >= u_grid_res) continue;
+            float nElev = elevation(np);
+            if (nElev < 0.0) continue; // skip ocean neighbors
+
+            float elevDiff = nElev - elev;
+            if (elevDiff > 0.0) {
+                // Neighbor is higher -- it contributes flow to us
+                float dist = (dx2 != 0 && dy != 0) ? 1.414 : 1.0;
+                float slopeToUs = elevDiff / (dist * dx);
+                vec2 nUV = (vec2(np) + 0.5) / float(u_grid_res);
+                float neighborFlow = texture(u_soil_prev, nUV).a;
+                flowAccum += FLOW_ACCUM_RATE * neighborFlow * clamp(slopeToUs, 0.0, 0.5) * u_dt;
+            }
+        }
+    }
+
+    // Determine if this cell is a river cell
+    bool isRiver = flowAccum > RIVER_THRESHOLD;
+
+    // River cells: boost moisture (water collects in channels)
+    if (isRiver) {
+        moisture += RIVER_MOISTURE_BOOST * u_dt;
+        moisture = clamp(moisture, 0.0, 1.0);
+    }
+
+    // At coastal cells (low elevation near sea level), amplify sediment for plume
+    float coastProximity = clamp(1.0 - elev / 8.0, 0.0, 1.0); // strongest at elev 0-8m
+    if (isRiver && coastProximity > 0.0) {
+        flowAccum += COASTAL_SEDIMENT_BOOST * flowAccum * coastProximity * u_dt;
+    }
+
+    // Write accumulated flow into sediment channel
+    sediment = flowAccum;
+
     // ── Nutrients ──
 
     // Decomposition slowly adds nutrients
@@ -2009,34 +2486,16 @@ void main() {
     // ── Erosion ──
 
     // Erosion proportional to slope * rainfall * inverse root resistance
+    // River channels erode much faster (concentrated flow)
     float rootResistance = 1.0 / (1.0 + ROOT_FACTOR * floraDensity);
-    float newErosion = EROSION_COEFF * slopeVal * rainAmount * rootResistance * u_dt;
+    float riverErosionMult = isRiver ? RIVER_EROSION_MULT : 1.0;
+    float newErosion = EROSION_COEFF * slopeVal * rainAmount * rootResistance * riverErosionMult * u_dt;
     erosion += newErosion;
 
-    // ── Sediment ──
-
-    // Accumulate from erosion
-    sediment += newErosion;
-
-    // Transport downslope: read neighbor sediment with upwind scheme
-    float sedL = texture(u_soil_prev, uv - vec2(texel.x, 0)).a;
-    float sedR = texture(u_soil_prev, uv + vec2(texel.x, 0)).a;
-    float sedD = texture(u_soil_prev, uv - vec2(0, texel.y)).a;
-    float sedU = texture(u_soil_prev, uv + vec2(0, texel.y)).a;
-
-    if (eL < 0.0) sedL = 0.0;
-    if (eR < 0.0) sedR = 0.0;
-    if (eD < 0.0) sedD = 0.0;
-    if (eU < 0.0) sedU = 0.0;
-
-    float sedFluxX = (flowU > 0.0)
-        ? flowU * (sedL - sediment) / dx
-        : flowU * (sediment - sedR) / dx;
-    float sedFluxY = (flowV > 0.0)
-        ? flowV * (sedD - sediment) / dx
-        : flowV * (sediment - sedU) / dx;
-
-    sediment += SEDIMENT_TRANSPORT * (sedFluxX + sedFluxY) * u_dt;
+    // Rivers also carry additional sediment proportional to flow * slope
+    if (isRiver) {
+        sediment += RIVER_SEDIMENT_RATE * flowSpeed * slopeVal * u_dt;
+    }
 
     // Clamp all channels
     moisture  = clamp(moisture,  0.0, 1.0);
@@ -2056,6 +2515,7 @@ std::string buildFloraShaderBody() {
 uniform sampler2D u_flora_prev;    // previous flora state
 uniform sampler2D u_soil;          // soil layer (moisture, nutrients)
 uniform sampler2D u_atmo_surface;  // atmosphere surface (wind, humidity)
+uniform sampler2D u_fauna;         // fauna layer (population for seed dispersal)
 uniform float u_dt;
 uniform int u_tick;
 
@@ -2073,6 +2533,7 @@ const float WIND_DAMAGE      = 0.001;
 const float FLOOD_DAMAGE     = 0.001;
 const float HEALTH_REGEN     = 0.005;  // faster health recovery
 const float MORTALITY_THRESHOLD = 0.05;
+const float SPREAD_RATE      = 0.005;  // seed dispersal rate
 
 // Simple hash for sunlight noise (prefixed to avoid redefinition)
 float floraHash(vec2 p) {
@@ -2183,7 +2644,56 @@ void main() {
     }
 
     // Smoothly transition type (avoid abrupt flipping)
-    vegType = mix(vegType, bestType, 0.05);
+    // Preserve succession stage (fractional part) while transitioning base type
+    float prevStage = fract(vegType) * 3.0; // 0=pioneer, 1=intermediate, 2=climax
+    vegType = mix(floor(vegType), bestType, 0.05);
+    float baseType = floor(vegType + 0.5);
+
+    // ── Succession Stages ──
+    // Encode in type channel fractional part: floor(type) = veg type, fract(type)*3 = stage
+    float successionStage = prevStage;
+
+    // After fire: reset to pioneer
+    if (health < 0.15) {
+        successionStage = 0.0;
+    }
+
+    // Pioneer -> intermediate: canopy > 0.2 (proxy for density > 0.3 sustained ~500 ticks)
+    if (successionStage < 0.5 && canopyHeight > 0.2 && density > 0.3) {
+        successionStage = 1.0;
+    }
+
+    // Intermediate -> climax: canopy > 0.6 and health > 0.7
+    if (successionStage > 0.5 && successionStage < 1.5 && canopyHeight > 0.6 && health > 0.7) {
+        successionStage = 2.0;
+    }
+
+    // Encode succession stage back into vegType fractional part
+    vegType = baseType + clamp(successionStage, 0.0, 2.0) / 3.0;
+
+    // Growth rate modifier by succession stage
+    float successionGrowthMod = 1.0;
+    if (successionStage < 0.5)       successionGrowthMod = 1.5; // pioneer: fast growth
+    else if (successionStage < 1.5)  successionGrowthMod = 1.0; // intermediate
+    else                             successionGrowthMod = 0.7; // climax: slow but tall
+
+    // ── Seasonal Phenology ──
+    float season = sin(float(u_tick) * 2.0 * 3.14159 / 10000.0); // one year per 10000 ticks
+    // Growing season (season > 0): boost growth
+    // Dry season (season < 0): reduce growth, increase drought stress
+    float seasonalMod = 1.0;
+    if (season > 0.0) {
+        seasonalMod = 1.0 + 0.3 * season;
+    } else {
+        seasonalMod = 1.0 + 0.1 * season; // reduces growth in dry season
+    }
+
+    // Fruiting season: when season transitions from positive to negative
+    // Encoded as slight density boost (food availability for fauna)
+    bool fruitingSeason = (season > -0.1 && season < 0.1 && density > 0.3);
+
+    // Apply succession and seasonal modifiers to growth rate
+    growthRate *= successionGrowthMod * seasonalMod;
 
     // ── Logistic growth ──
     growthRate *= (1.0 - density);  // logistic cap
@@ -2192,16 +2702,108 @@ void main() {
     // Competition: density capped at 1.0
     density = min(density, 1.0);
 
+    // ── Vegetation spread / seed dispersal ──
+    // Read flora density from 4 cardinal neighbors (reuse texel from above)
+    float nL = texture(u_flora_prev, uv - vec2(texel.x, 0.0)).r;
+    float nR = texture(u_flora_prev, uv + vec2(texel.x, 0.0)).r;
+    float nD = texture(u_flora_prev, uv - vec2(0.0, texel.y)).r;
+    float nU = texture(u_flora_prev, uv + vec2(0.0, texel.y)).r;
+
+    // Mask non-land neighbors (no spread from ocean)
+    float eLn = elevation(px + ivec2(-1, 0));
+    float eRn = elevation(px + ivec2( 1, 0));
+    float eDn = elevation(px + ivec2( 0,-1));
+    float eUn = elevation(px + ivec2( 0, 1));
+    if (eLn < 0.0) nL = 0.0;
+    if (eRn < 0.0) nR = 0.0;
+    if (eDn < 0.0) nD = 0.0;
+    if (eUn < 0.0) nU = 0.0;
+
+    // Read fauna population for animal-mediated dispersal
+    float faunaPop = texture(u_fauna, uv).r;
+
+    // Wind + animal dispersal factor
+    float dispersalFactor = (windSpeed * 0.1 + faunaPop) * SPREAD_RATE;
+
+    // Seeds spread from higher-density neighbors into this cell
+    float spreadIn = 0.0;
+    spreadIn += max(0.0, nL - density);
+    spreadIn += max(0.0, nR - density);
+    spreadIn += max(0.0, nD - density);
+    spreadIn += max(0.0, nU - density);
+    density += spreadIn * dispersalFactor * u_dt;
+
+    density = min(density, 1.0);
+
+    // ── Canopy Light Competition ──
+    // Read neighbor canopy heights
+    float nCanopyL = texture(u_flora_prev, uv - vec2(texel.x, 0.0)).b;
+    float nCanopyR = texture(u_flora_prev, uv + vec2(texel.x, 0.0)).b;
+    float nCanopyD = texture(u_flora_prev, uv - vec2(0.0, texel.y)).b;
+    float nCanopyU = texture(u_flora_prev, uv + vec2(0.0, texel.y)).b;
+
+    // Mask ocean neighbors
+    if (eLn < 0.0) nCanopyL = 0.0;
+    if (eRn < 0.0) nCanopyR = 0.0;
+    if (eDn < 0.0) nCanopyD = 0.0;
+    if (eUn < 0.0) nCanopyU = 0.0;
+
+    float avgNeighborCanopy = (nCanopyL + nCanopyR + nCanopyD + nCanopyU) / 4.0;
+    bool isTallest = (canopyHeight >= nCanopyL && canopyHeight >= nCanopyR
+                   && canopyHeight >= nCanopyD && canopyHeight >= nCanopyU);
+
+    // If neighbors overshadow this cell by 0.2+, reduce growth (shade penalty)
+    float lightCompetitionMod = 1.0;
+    if (avgNeighborCanopy > canopyHeight + 0.2) {
+        lightCompetitionMod = 0.5; // shaded: 50% growth reduction
+    }
+    // If this cell is tallest, sunlight bonus
+    if (isTallest && canopyHeight > 0.05) {
+        lightCompetitionMod = 1.2; // +20% growth
+    }
+    // Apply light competition retroactively to density growth this tick
+    float growthThisTick = growthRate * u_dt;
+    float lightAdjust = growthThisTick * (lightCompetitionMod - 1.0);
+    density += lightAdjust;
+    density = clamp(density, 0.0, 1.0);
+
+    // ── Mycorrhizal Networks ──
+    // Count dense neighbors (density > 0.3)
+    int denseNeighborCount = 0;
+    if (nL > 0.3) denseNeighborCount += 1;
+    if (nR > 0.3) denseNeighborCount += 1;
+    if (nD > 0.3) denseNeighborCount += 1;
+    if (nU > 0.3) denseNeighborCount += 1;
+
+    // Forest network: self density > 0.4 and at least 2 dense neighbors
+    bool inForestNetwork = (density > 0.4 && denseNeighborCount >= 2);
+    if (inForestNetwork) {
+        // Nutrient sharing bonus
+        health += 0.002 * u_dt;
+    } else if (denseNeighborCount == 0) {
+        // Isolated tree penalty: 20% slower growth (applied to density)
+        density -= growthRate * u_dt * 0.2;
+        density = max(density, 0.0);
+    }
+
     // ── Canopy height ──
     // Canopy grows with density, type determines max height
     float maxCanopy = 1.0;
-    float roundedType = floor(vegType + 0.5);
+    // Use baseType (floor of vegType) since fractional part now encodes succession
+    float roundedType = baseType;
     if (roundedType == TYPE_STRAND)            maxCanopy = 0.2;
     else if (roundedType == TYPE_MANGROVE)     maxCanopy = 0.4;
     else if (roundedType == TYPE_WETLAND)      maxCanopy = 0.3;
     else if (roundedType == TYPE_RAINFOREST)   maxCanopy = 1.0;
     else if (roundedType == TYPE_CLOUD_FOREST) maxCanopy = 0.8;
     else if (roundedType == TYPE_SCRUB)        maxCanopy = 0.15;
+
+    // Succession stage limits canopy max: pioneer 0.3, intermediate 0.6, climax 1.0
+    float successionCanopyLimit = 1.0;
+    if (successionStage < 0.5)       successionCanopyLimit = 0.3;
+    else if (successionStage < 1.5)  successionCanopyLimit = 0.6;
+    else                             successionCanopyLimit = 1.0;
+    maxCanopy *= successionCanopyLimit;
 
     float targetCanopy = density * maxCanopy;
     canopyHeight = mix(canopyHeight, targetCanopy, 0.02);
@@ -2215,8 +2817,23 @@ void main() {
         health -= DROUGHT_DAMAGE * (0.2 - soilMoisture) / 0.2 * u_dt;
     }
 
-    // Wind damage: high wind
-    if (windSpeed > 10.0) {
+    // Increased drought stress during dry season
+    if (season < 0.0 && soilMoisture < 0.3) {
+        health -= DROUGHT_DAMAGE * abs(season) * 0.5 * u_dt;
+    }
+
+    // ── Storm damage: wind exceeding threshold ──
+    if (windSpeed > 12.0) {
+        float stormDamage = max(0.0, windSpeed - 12.0) * 0.01 * u_dt;
+        // Tall canopy (>0.5) is more vulnerable to wind
+        float canopyVulnerability = 1.0 + max(0.0, canopyHeight - 0.5) * 2.0;
+        health -= stormDamage * canopyVulnerability;
+        // Trees blown down: if health critically low from storm, reduce canopy
+        if (health < 0.2) {
+            canopyHeight *= (1.0 - 0.05 * u_dt);
+        }
+    } else if (windSpeed > 10.0) {
+        // Moderate wind damage (original behavior for 10-12 m/s range)
         health -= WIND_DAMAGE * (windSpeed - 10.0) / 10.0 * u_dt;
     }
 
@@ -2227,9 +2844,112 @@ void main() {
 
     health = clamp(health, 0.0, 1.0);
 
+    // ── Wildfire ──
+)" R"(
+    // Fire conditions: low soil moisture (drought) + high wind + sufficient fuel
+    if (density > 0.3) {
+        float fireProb = 0.0001 * max(0.0, 1.0 - soilMoisture * 3.0) * windSpeed * density;
+
+        // Vegetation type fire susceptibility: scrub most prone, rainforest least
+        float fireTypeMultiplier = 1.0;
+        if (roundedType == TYPE_SCRUB)          fireTypeMultiplier = 2.0;
+        else if (roundedType == TYPE_STRAND)    fireTypeMultiplier = 1.5;
+        else if (roundedType == TYPE_WETLAND)   fireTypeMultiplier = 0.5;
+        else if (roundedType == TYPE_MANGROVE)  fireTypeMultiplier = 0.3;
+        else if (roundedType == TYPE_CLOUD_FOREST) fireTypeMultiplier = 0.6;
+        else if (roundedType == TYPE_RAINFOREST)   fireTypeMultiplier = 0.4;
+        fireProb *= fireTypeMultiplier;
+
+        // Fire spreads from neighbors: if a neighbor recently burned (health < 0.1)
+        float nHealthL = texture(u_flora_prev, uv - vec2(texel.x, 0.0)).a;
+        float nHealthR = texture(u_flora_prev, uv + vec2(texel.x, 0.0)).a;
+        float nHealthD = texture(u_flora_prev, uv - vec2(0.0, texel.y)).a;
+        float nHealthU = texture(u_flora_prev, uv + vec2(0.0, texel.y)).a;
+
+        bool neighborBurned = (nHealthL < 0.1 && eLn >= 0.0)
+                           || (nHealthR < 0.1 && eRn >= 0.0)
+                           || (nHealthD < 0.1 && eDn >= 0.0)
+                           || (nHealthU < 0.1 && eUn >= 0.0);
+        if (neighborBurned && soilMoisture < 0.4) {
+            fireProb *= 100.0;
+        }
+
+        // Use noise as random trigger
+        float fireRoll = floraHash(uv * 1000.0 + float(u_tick) * 0.01);
+        if (fireRoll < fireProb) {
+            density      = 0.05;
+            health       = 0.1;
+            canopyHeight = 0.0;
+        }
+    }
+
+    // ── Invasive Species ──
+    // Invasive = type 5.5 (scrub base + fractional encodes invasive pioneer)
+    bool isInvasive = (abs(vegType - 5.5) < 0.1);
+
+    // After fire or storm damage: chance of invasive colonization
+    if (health < 0.2 && density < 0.1 && !isInvasive) {
+        float invasiveRoll = floraHash(uv * 777.0 + float(u_tick) * 0.03);
+        if (invasiveRoll < 0.2) {
+            vegType = 5.5; // invasive: scrub base + invasion marker
+            isInvasive = true;
+            successionStage = 0.0;
+        }
+    }
+
+    if (isInvasive) {
+        // Invasive grows 3x faster, spreads 2x faster
+        density += growthRate * u_dt * 2.0; // extra 2x on top of normal (~3x total)
+        // Lower canopy max for invasive
+        canopyHeight = min(canopyHeight, 0.4);
+        // Reduces soil nutrients faster (encoded as health drain)
+        health -= 0.001 * u_dt;
+        // Outcompeted by healthy native forest
+        float nDensityL = texture(u_flora_prev, uv - vec2(texel.x, 0.0)).r;
+        float nTypeL    = texture(u_flora_prev, uv - vec2(texel.x, 0.0)).g;
+        float nDensityR = texture(u_flora_prev, uv + vec2(texel.x, 0.0)).r;
+        float nTypeR    = texture(u_flora_prev, uv + vec2(texel.x, 0.0)).g;
+        float nDensityD = texture(u_flora_prev, uv - vec2(0.0, texel.y)).r;
+        float nTypeD    = texture(u_flora_prev, uv - vec2(0.0, texel.y)).g;
+        float nDensityU = texture(u_flora_prev, uv + vec2(0.0, texel.y)).r;
+        float nTypeU    = texture(u_flora_prev, uv + vec2(0.0, texel.y)).g;
+        float nativeCompetition = 0.0;
+        if (nDensityL > 0.5 && abs(nTypeL - 5.5) > 0.1) nativeCompetition += 1.0;
+        if (nDensityR > 0.5 && abs(nTypeR - 5.5) > 0.1) nativeCompetition += 1.0;
+        if (nDensityD > 0.5 && abs(nTypeD - 5.5) > 0.1) nativeCompetition += 1.0;
+        if (nDensityU > 0.5 && abs(nTypeU - 5.5) > 0.1) nativeCompetition += 1.0;
+        if (nativeCompetition >= 2.0) {
+            density -= 0.003 * u_dt;
+            if (density < 0.15) {
+                vegType = TYPE_SCRUB; // revert to native scrub
+                isInvasive = false;
+            }
+        }
+    }
+
     // Mortality: if health very low, density declines
     if (health < MORTALITY_THRESHOLD) {
         density -= 0.005 * (MORTALITY_THRESHOLD - health) / MORTALITY_THRESHOLD * u_dt;
+    }
+
+    // ── Seed Banks ──
+    // When vegetation is destroyed, save type as dormant seeds
+    if (density < 0.05 && density > 0.001) {
+        density = 0.01; // dormant seed bank persists
+        // Type channel preserved -- seeds remember what grew here
+    }
+    // Seed bank activation: soil moisture recovers above 0.3
+    if (density > 0.005 && density <= 0.01 && soilMoisture > 0.3) {
+        density += growthRate * u_dt * 2.0; // accelerated germination
+    }
+    // Accelerated growth from seed bank while density < 0.2
+    if (density > 0.01 && density < 0.2 && soilMoisture > 0.3) {
+        density += growthRate * u_dt * 1.0; // extra growth from stored seeds
+    }
+
+    // ── Fruiting season: slight density boost for fauna food availability ──
+    if (fruitingSeason) {
+        density += 0.001 * u_dt;
     }
 
     density = clamp(density, 0.0, 1.0);
@@ -2244,9 +2964,10 @@ void main() {
 
 std::string buildFaunaShaderBody() {
     return R"(
-uniform sampler2D u_fauna_prev;  // previous fauna state
-uniform sampler2D u_flora;       // flora layer (density)
-uniform sampler2D u_soil;        // soil layer (moisture)
+uniform sampler2D u_fauna_prev;    // previous fauna state
+uniform sampler2D u_flora;         // flora layer (density)
+uniform sampler2D u_soil;          // soil layer (moisture)
+uniform sampler2D u_atmo_surface;  // atmosphere surface (wind, humidity)
 uniform float u_dt;
 uniform int u_tick;
 
@@ -2289,13 +3010,18 @@ void main() {
         stress     = 0.0;
     }
 
-    // Read flora density (channel r)
+    // Read flora state (density in r, health in a)
     vec4 floraData = texture(u_flora, uv);
     float floraDensity = max(floraData.r, 0.0);
+    float floraHealth  = floraData.a;
 
     // Read soil moisture (channel r)
     vec4 soilData = texture(u_soil, uv);
     float soilMoisture = soilData.r;
+
+    // Read atmosphere: wind speed from atmo_surface
+    vec4 atmoData = texture(u_atmo_surface, uv);
+    float windSpeed = length(atmoData.rg);
 
     // ── Decompose population into herbivore and predator fractions ──
     float herbFrac = 1.0 - speciesMix;
@@ -2384,6 +3110,15 @@ void main() {
 
     float stressInput = (habitatStress + overPopStress + envStress) * 0.002;
     stress += stressInput * u_dt;
+
+    // Storm stress: high wind increases fauna stress
+    stress += max(0.0, windSpeed - 10.0) * 0.005 * u_dt;
+
+    // Damaged habitat stress: low flora health (e.g. post-fire, post-storm) increases stress
+    if (floraHealth < 0.3) {
+        stress += (0.3 - floraHealth) * 0.003 * u_dt;
+    }
+
     // Recovery
     stress -= STRESS_RECOVERY * u_dt;
     stress = clamp(stress, 0.0, 1.0);
@@ -2413,6 +3148,10 @@ const float INVERT_GROWTH_RATE = 0.003;    // invertebrate growth from coral hea
 const float INVERT_DECAY_RATE  = 0.002;    // invertebrate natural decline
 const float LIGHT_ATTENUATION  = 0.06;     // k for exp(-k*depth)
 const float SEDIMENT_PENALTY   = 0.5;      // coral suppression from coastal turbidity
+const float RECRUIT_RATE       = 0.003;    // larval recruitment rate from neighbors
+const float COTS_CORAL_LOSS    = 0.01;     // coral eaten by COTS per tick
+const float COTS_DECAY         = 0.995;    // COTS decline per tick without food
+const float SEAGRASS_GROWTH    = 0.003;    // seagrass growth rate on sandy substrate
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -2457,10 +3196,37 @@ void main() {
 
     // ── Sedimentation penalty near coast ──
     float coastDist = distToCoast(px);
+    float localSlope = slope(px);
     float sedPenalty = 1.0;
     if (coastDist < 0.1) {
         sedPenalty = 1.0 - SEDIMENT_PENALTY * (1.0 - coastDist / 0.1);
     }
+
+    // ── Feature 6: Ocean Acidification ──
+    // Slow background reduction in calcification over very long timescales
+    float tickF = float(u_tick);
+    float acidification = tickF * 0.0000001;
+    float acidFactor = max(0.3, 1.0 - acidification);
+
+    // ── Feature 1: Coral Morphology Diversity ──
+    // Wave height determines morphology bias:
+    //   Low waves  -> branching dominates (fast growth, fragile)
+    //   High waves -> massive dominates   (slow growth, storm-resistant)
+    // morphBias: 0.0 = pure branching, 1.0 = pure massive
+    // Stored in the invertebrate channel's fractional encoding:
+    //   inverts stores population in [0..0.99], morphBias encoded in third decimal
+    float prevMorphBias = fract(prev.b * 100.0);  // extract encoded morphology from inverts
+    // Compute target morphology from wave environment
+    float targetMorph = smoothstep(0.3, 1.5, waveHeight);
+    // Smooth transition of morphology bias
+    float morphBias = mix(prevMorphBias, targetMorph, 0.02);
+    morphBias = clamp(morphBias, 0.0, 1.0);
+
+    // Morphology affects growth rate and storm vulnerability
+    // branching (morphBias~0): growthMult=2.0, damageMult=1.0
+    // massive   (morphBias~1): growthMult=0.5, damageMult=0.3
+    float morphGrowthMult = mix(2.0, 0.5, morphBias);
+    float morphDamageMult = mix(1.0, 0.3, morphBias);
 
     // ── Coral growth ──
     // Temperature-dependent growth: peaks at 25-29C, zero below 18C
@@ -2474,7 +3240,9 @@ void main() {
         }
     }
 
-    float coralGrowth = CORAL_GROWTH_MAX * tempGrowth * lightFactor * sedPenalty;
+    // Apply morphology growth multiplier and acidification factor
+    float coralGrowth = CORAL_GROWTH_MAX * tempGrowth * lightFactor * sedPenalty
+                      * morphGrowthMult * acidFactor;
 
     // ── Cumulative bleaching model ──
     // Track thermal stress via reef_health reduction rate
@@ -2496,6 +3264,13 @@ void main() {
         rHealth += BLEACH_RECOVERY * u_dt;
     }
 
+    // ── Storm damage modulated by morphology ──
+    // High wave events damage coral; branching is more fragile, massive is resistant
+    if (waveHeight > 1.5) {
+        float stormDamage = (waveHeight - 1.5) * 0.005 * morphDamageMult;
+        coral -= stormDamage * u_dt;
+    }
+
     // Apply coral growth (suppressed post-bleaching if health is still low)
     float recoverySuppress = clamp(rHealth * 2.0, 0.0, 1.0);
     // Post-bleaching regrowth at slower rate
@@ -2504,11 +3279,125 @@ void main() {
         : coralGrowth;
     coral += effectiveGrowth * u_dt;
 
+    // ── Feature 2 & 3: Spatial Recruitment (Larval Dispersal) & Mass Spawning ──
+    vec2 texel = vec2(1.0 / float(u_grid_res));
+
+    // Read 4 cardinal neighbors
+    vec4 nL = texture(u_reef_prev, uv + vec2(-texel.x, 0.0));
+    vec4 nR = texture(u_reef_prev, uv + vec2( texel.x, 0.0));
+    vec4 nD = texture(u_reef_prev, uv + vec2(0.0, -texel.y));
+    vec4 nU = texture(u_reef_prev, uv + vec2(0.0,  texel.y));
+
+    // Determine recruitment rate (base or spawning-boosted)
+    float recruitRate = RECRUIT_RATE;
+
+    // Feature 3: Mass spawning events — every ~5000 ticks, 50-tick window
+    bool isSpawning = (mod(tickF, 5000.0) < 50.0) && (u_tick > 0);
+    // Spawning requires SST 27-29C (optimal range)
+    bool sstOptimal = (sst >= 27.0 && sst <= 29.0);
+    if (isSpawning && sstOptimal) {
+        recruitRate *= 10.0;
+    }
+
+    // Accumulate recruitment from neighbors with higher coral and good health
+    float totalRecruitment = 0.0;
+
+    // Neighbor left
+    float nCoralL = nL.r;
+    float nHealthL = clamp(nL.a, 0.0, 1.0);
+    if (nCoralL > coral && nHealthL > 0.3) {
+        totalRecruitment += recruitRate * max(0.0, nCoralL - coral) * nHealthL;
+    }
+    // During spawning, also recruit from any cell with coral > 0.3
+    if (isSpawning && sstOptimal && nCoralL > 0.3) {
+        totalRecruitment += recruitRate * nCoralL * nHealthL * 0.1;
+    }
+
+    // Neighbor right
+    float nCoralR = nR.r;
+    float nHealthR = clamp(nR.a, 0.0, 1.0);
+    if (nCoralR > coral && nHealthR > 0.3) {
+        totalRecruitment += recruitRate * max(0.0, nCoralR - coral) * nHealthR;
+    }
+    if (isSpawning && sstOptimal && nCoralR > 0.3) {
+        totalRecruitment += recruitRate * nCoralR * nHealthR * 0.1;
+    }
+
+    // Neighbor down
+    float nCoralD = nD.r;
+    float nHealthD = clamp(nD.a, 0.0, 1.0);
+    if (nCoralD > coral && nHealthD > 0.3) {
+        totalRecruitment += recruitRate * max(0.0, nCoralD - coral) * nHealthD;
+    }
+    if (isSpawning && sstOptimal && nCoralD > 0.3) {
+        totalRecruitment += recruitRate * nCoralD * nHealthD * 0.1;
+    }
+
+    // Neighbor up
+    float nCoralU = nU.r;
+    float nHealthU = clamp(nU.a, 0.0, 1.0);
+    if (nCoralU > coral && nHealthU > 0.3) {
+        totalRecruitment += recruitRate * max(0.0, nCoralU - coral) * nHealthU;
+    }
+    if (isSpawning && sstOptimal && nCoralU > 0.3) {
+        totalRecruitment += recruitRate * nCoralU * nHealthU * 0.1;
+    }
+
+    coral += totalRecruitment * u_dt;
+
+    // ── Feature 4: Crown-of-Thorns Starfish (COTS) Outbreaks ──
+    // COTS population encoded in algae channel upper range (algae > 0.5 = excess is COTS)
+    float cotsPopulation = max(0.0, algae - 0.5);
+
+    // COTS bloom when nutrient runoff is high (close to coast = terrestrial nutrients)
+    if (coastDist < 0.05) {
+        float nutrientLevel = 1.0 - coastDist / 0.05;
+        // COTS reproduce in nutrient-rich water
+        cotsPopulation += 0.002 * nutrientLevel * u_dt;
+    }
+
+    // COTS eat coral
+    float cotsCoralLoss = cotsPopulation * COTS_CORAL_LOSS * u_dt;
+    coral -= cotsCoralLoss;
+
+    // COTS decline without food (when coral is low)
+    if (coral < 0.2) {
+        cotsPopulation *= COTS_DECAY;
+    }
+
     // ── Algae dynamics ──
     // Algae grows when coral is low and invertebrate grazing is low
     float algaeSpace = max(1.0 - coral, 0.0);
     float grazing = ALGAE_GRAZING * inverts;
-    algae += (ALGAE_GROWTH_RATE * algaeSpace - grazing) * u_dt;
+    float baseAlgae = min(algae, 0.5);  // true algae portion (below 0.5 threshold)
+    baseAlgae += (ALGAE_GROWTH_RATE * algaeSpace - grazing) * u_dt;
+    baseAlgae = clamp(baseAlgae, 0.0, 0.5);
+
+    // Recombine: algae channel = true algae + COTS population in upper range
+    cotsPopulation = clamp(cotsPopulation, 0.0, 0.5);
+    algae = baseAlgae + cotsPopulation;
+
+    // ── Feature 5: Seagrass Beds ──
+    // On sandy substrate (shallow, low coral, low slope): algae channel repurposed as seagrass
+    // Seagrass grows on flat sandy areas in shallow water (depth 2-10m)
+    bool seagrassZone = (coral < 0.1) && (depth >= 2.0) && (depth <= 10.0)
+                     && (localSlope < 0.15);
+
+    if (seagrassZone) {
+        // In seagrass zones, the algae channel represents seagrass instead
+        float seagrass = baseAlgae;  // reinterpret current value as seagrass
+        // Seagrass growth: favors shallow, flat, sandy substrate
+        float depthSuitability = smoothstep(2.0, 4.0, depth) * smoothstep(10.0, 6.0, depth);
+        float slopeSuitability = smoothstep(0.15, 0.0, localSlope);
+        seagrass += SEAGRASS_GROWTH * depthSuitability * slopeSuitability * lightFactor * u_dt;
+        seagrass = clamp(seagrass, 0.0, 0.5);
+
+        // Seagrass stabilizes sediment — reduce turbidity effect locally
+        rHealth += 0.001 * seagrass * u_dt;
+
+        // Store seagrass in algae channel (COTS not present in seagrass zones)
+        algae = seagrass;
+    }
 
     // ── Invertebrate dynamics ──
     // Sustained by coral health + moderate wave energy
@@ -2534,7 +3423,14 @@ void main() {
     inverts = clamp(inverts, 0.0, 1.0);
     rHealth = clamp(rHealth, 0.0, 1.0);
 
-    imageStore(outTex, px, vec4(coral, algae, inverts, rHealth));
+    // ── Encode morphology bias into invertebrate channel ──
+    // Store morphBias in the third decimal place of inverts:
+    // inverts is quantized to [0..0.99], morphBias adds 0.00X
+    float invertsBase = floor(inverts * 100.0) / 100.0;
+    float encodedInverts = invertsBase + morphBias * 0.01;
+    encodedInverts = clamp(encodedInverts, 0.0, 1.0);
+
+    imageStore(outTex, px, vec4(coral, algae, encodedInverts, rHealth));
 }
 )";
 }

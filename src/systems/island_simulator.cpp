@@ -434,6 +434,10 @@ void IslandSimulator::dispatchLayer(SimulationLayer& layer) {
         glActiveTexture(GL_TEXTURE0 + texUnit);
         glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::AtmoSurface].readTex());
         glUniform1i(glGetUniformLocation(layer.program, "u_atmo_surface"), texUnit++);
+        // Fauna for seed dispersal
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::Fauna].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_fauna"), texUnit++);
     } else if (layer.id == LayerId::Fauna) {
         glActiveTexture(GL_TEXTURE0 + texUnit);
         glBindTexture(GL_TEXTURE_2D, layer.readTex());
@@ -444,6 +448,10 @@ void IslandSimulator::dispatchLayer(SimulationLayer& layer) {
         glActiveTexture(GL_TEXTURE0 + texUnit);
         glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::Soil].readTex());
         glUniform1i(glGetUniformLocation(layer.program, "u_soil"), texUnit++);
+        // Atmosphere for storm stress
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::AtmoSurface].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_atmo_surface"), texUnit++);
     } else if (layer.id == LayerId::Reef) {
         glActiveTexture(GL_TEXTURE0 + texUnit);
         glBindTexture(GL_TEXTURE_2D, layer.readTex());

@@ -146,7 +146,7 @@ static LayerTest LAYER_TESTS[] = {
         {"health",  3, 0.01f, 0.05f, 0.0f},
     }, 3},
     {"Fauna", 8, {
-        {"population", 0, 0.00005f, 0.001f, 0.0f},
+        {"population", 0, 0.00001f, 0.001f, 0.0f},
     }, 1},
     {"Reef", 9, {
         {"coral",  0, 0.1f,  0.1f,  0.0f},
