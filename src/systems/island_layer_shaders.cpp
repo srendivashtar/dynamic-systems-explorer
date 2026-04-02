@@ -125,7 +125,8 @@ void main() {
     float terrainNoise = fbm(uv * 8.0 + float(u_seed) * 0.37, 4) * 0.3;
 
     // Combine: elevation in meters
-    float elev = (falloff * (peakContrib * u_peak_height + terrainNoise * 200.0)) - 50.0;
+    // The -20 baseline means most of the falloff zone is above water, creating a larger island
+    float elev = (falloff * (peakContrib * u_peak_height + terrainNoise * 200.0 + 100.0)) - 20.0;
 
     // Reef shelf: shallow ring around island
     float shelfDist = abs(dist - u_island_radius) / max(u_reef_width, 0.001);
@@ -280,33 +281,40 @@ void main() {
     h *= 0.95; // strong damping to prevent blowup
     h = clamp(h, -10.0, 10.0);
 
-    // SST evolution with diurnal cycle (scaled by solar_intensity uniform)
-    float solarHeating = 0.0015 * solar * u_solar_intensity;
-    float nightCooling = 0.0005 * (1.0 - solar) * u_solar_intensity;
-    float evapCooling = 0.0003 * windSpeed;
-    // Shallow water heats/cools faster
+    // SST evolution with diurnal cycle
+    // Equilibrium: SST relaxes toward a baseline that varies with depth and latitude
+    float baseSST = 28.0 - abs(uv.y - 0.5) * 8.0; // warmer at center
+    if (depth < 50.0) baseSST += 1.5; // shallow water is warmer
+
+    // Diurnal perturbation around equilibrium
     float depthFactor = 1.0 / (1.0 + depth * 0.01);
-    sst += (solarHeating - nightCooling - evapCooling) * depthFactor * u_dt;
-    // Diffuse SST toward neighbors
+    float diurnalSwing = 2.0 * u_solar_intensity * depthFactor; // degrees of day/night variation
+    float targetSST = baseSST + diurnalSwing * (solar - 0.5); // above base during day, below at night
+    // Wind cooling reduces target
+    targetSST -= 0.5 * windSpeed * depthFactor;
+
+    // Relax toward target — fast enough to see change, slow enough to not snap
+    sst = mix(sst, targetSST, 0.01);
+
+    // Advective SST diffusion from neighbors
     float sstAvg = (sstL + sstR + sstD + sstU) * 0.25;
-    sst = mix(sst, sstAvg, 0.001);
+    sst = mix(sst, sstAvg, 0.005);
     sst = clamp(sst, 15.0, 35.0);
 
     // === BACKGROUND CURRENT FORCING ===
-    // Constant forcing everywhere: accelerate toward background current
-    // This acts like a body force (e.g., large-scale pressure gradient driving the current)
-    float bgForceStrength = 0.05; // strong enough to establish flow within ~20 ticks
-    u += (u_bg_current.x - u) * bgForceStrength;
-    v += (u_bg_current.y - v) * bgForceStrength;
+    // Gentle body force — NOT a direct velocity relaxation.
+    // This adds acceleration toward the background, but doesn't kill local dynamics.
+    float bgAccel = 0.0005; // m/s^2 — takes ~1000s to accelerate 0.5 m/s from rest
+    u += (u_bg_current.x - u) * bgAccel * u_dt;
+    v += (u_bg_current.y - v) * bgAccel * u_dt;
 
-    // Stronger enforcement at domain boundary (inflow condition)
+    // Boundary inflow: strong only at the outer ring
     float distFromCenter = length(uv - vec2(0.5));
-    float boundaryStart = 0.35;
-    if (distFromCenter > boundaryStart) {
-        float t = smoothstep(boundaryStart, 0.5, distFromCenter);
-        u = mix(u, u_bg_current.x, t * 0.6);
-        v = mix(v, u_bg_current.y, t * 0.6);
-        sst = mix(sst, 27.0, t * 0.1);
+    if (distFromCenter > 0.42) {
+        float t = smoothstep(0.42, 0.5, distFromCenter);
+        u = mix(u, u_bg_current.x, t * t * 0.5);
+        v = mix(v, u_bg_current.y, t * t * 0.5);
+        sst = mix(sst, 27.0, t * 0.05);
     }
 
     imageStore(outTex, px, vec4(u, v, h, sst));
@@ -378,7 +386,8 @@ void main() {
     float localTemp = (elev >= 0.0) ? landTemp - elev * 0.006 : oceanTemp; // lapse rate on land
 
     // Thermal pressure: hot air rises -> low pressure
-    float thermalPressure = 1013.0 - (localTemp - 28.0) * 0.5;
+    // Stronger contrast so land-sea breeze is visible
+    float thermalPressure = 1013.0 - (localTemp - 28.0) * 2.0;
 
     // Pressure gradient from neighbors
     float pL = texture(u_atmo_prev, uv - vec2(texel.x, 0)).a;
@@ -397,17 +406,20 @@ void main() {
     windU = (windU + forcingU * u_dt + u_atmo_friction * TRADE_WIND.x * u_dt) * frictionDamp;
     windV = (windV + forcingV * u_dt + u_atmo_friction * TRADE_WIND.y * u_dt) * frictionDamp;
 
-    // Orographic forcing
+    // Orographic forcing — wind blocked by terrain, humidity wrung out
     if (elev > 0.0) {
-        float terrainFactor = clamp(elev / 500.0, 0.0, 1.0);
-        windU *= (1.0 - 0.4 * terrainFactor);
-        windV *= (1.0 - 0.4 * terrainFactor);
+        float terrainFactor = clamp(elev / 300.0, 0.0, 0.9); // stronger blocking
+        windU *= (1.0 - terrainFactor);
+        windV *= (1.0 - terrainFactor);
 
-        // Orographic lift -> precipitation
+        // Orographic lift -> precipitation (much stronger)
         float windSpeed = length(vec2(windU, windV));
         float slopeVal = slope(px);
-        float liftFactor = slopeVal * windSpeed * 0.02;
+        float liftFactor = slopeVal * windSpeed * 0.1; // 5x stronger
         humidity -= liftFactor * u_dt;
+
+        // Land evapotranspiration adds some moisture back
+        humidity += 0.00001 * u_dt;
     }
 
     // Evaporation from ocean (scaled by evap_rate uniform)
@@ -433,10 +445,10 @@ void main() {
     float vD = texture(u_atmo_prev, uv - vec2(0, texel.y)).g;
     float vU = texture(u_atmo_prev, uv + vec2(0, texel.y)).g;
     float divergence = ((uR - uL) + (vU - vD)) / (2.0 * dx);
-    // Gently adjust pressure from divergence (small coefficient for stability)
-    pressure -= 0.01 * divergence * u_dt;
-    // Strong relaxation toward thermal equilibrium
-    pressure = mix(pressure, thermalPressure, 0.1);
+    // Pressure from divergence + thermal relaxation
+    pressure -= 0.05 * divergence * u_dt;
+    // Moderate relaxation toward thermal equilibrium — slow enough for patterns to develop
+    pressure = mix(pressure, thermalPressure, 0.02);
     // Clamp for safety
     pressure = clamp(pressure, 990.0, 1030.0);
 
