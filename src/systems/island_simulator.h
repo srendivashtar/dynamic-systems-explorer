@@ -155,6 +155,13 @@ private:
     double m_zoom = 1.0;
     int m_viewW = 0, m_viewH = 0;
 
+    // 3D camera (orbit around island)
+    bool m_view3D = true;
+    float m_camOrbit = 45.0f;     // horizontal angle (degrees)
+    float m_camTilt = 35.0f;      // vertical angle (degrees, 0=horizon, 90=top-down)
+    float m_camDist = 2.5f;       // distance from center (in domain units)
+    float m_camHeight = 0.5f;     // vertical height scale for terrain exaggeration
+
     // Params (sliders)
     std::vector<ParamDescriptor> m_params;
     void rebuildParams();

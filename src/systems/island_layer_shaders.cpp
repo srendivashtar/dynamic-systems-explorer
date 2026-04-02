@@ -1156,6 +1156,13 @@ uniform sampler2D u_fauna_layer; // fauna: population, species, migration, stres
 uniform sampler2D u_reef_layer;  // reef: coral, algae, inverts, health
 uniform sampler2D u_pelagic_layer; // pelagic: density, species, migration, feeding
 
+// 3D camera
+uniform int u_view3d;
+uniform float u_cam_orbit;
+uniform float u_cam_tilt;
+uniform float u_cam_dist;
+uniform float u_cam_height;   // vertical exaggeration
+
 // ── Hash noise for LIC ────────────────────────────────────────
 float licHash(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * vec3(443.897, 441.423, 437.195));
@@ -1235,11 +1242,256 @@ float getScalarValue(int mode, vec4 data) {
     return clamp(data.r * 0.5 + 0.5, 0.0, 1.0);
 }
 
+// ── 3D Ray-march heightmap ────────────────────────────────────
+// Returns UV hit position, or (-1,-1) if no hit
+// hitY = world height at hit point
+
+// Sample terrain height at UV (in world units, with exaggeration)
+float worldHeight(vec2 uv) {
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return -1.0;
+    float elev = texture(u_terrain, uv).r;
+    // Scale: domain is 1x1 in XZ, height in same units
+    // Peak ~800m in a 20000m domain = 0.04 units
+    // Apply exaggeration to make terrain visible
+    return elev / DOMAIN_SIZE * u_cam_height * 10.0;
+}
+
+// Water surface height (sea level = 0 in world)
+const float WATER_LEVEL = 0.0;
+
+struct RayHit {
+    vec2 uv;
+    float height;
+    bool hitTerrain;
+    bool hitWater;
+    float dist;
+};
+
+RayHit marchRay(vec3 ro, vec3 rd) {
+    RayHit hit;
+    hit.uv = vec2(-1.0);
+    hit.hitTerrain = false;
+    hit.hitWater = false;
+    hit.dist = 0.0;
+
+    float tMax = 5.0;     // max ray distance
+    float dt = 0.003;     // step size (small for accuracy)
+    float t = 0.0;
+
+    for (int i = 0; i < 300; i++) {
+        vec3 p = ro + rd * t;
+
+        // Map world XZ to UV (domain is centered at 0.5, 0.5)
+        vec2 uv = p.xz + vec2(0.5);
+
+        // Out of bounds
+        if (uv.x < -0.1 || uv.x > 1.1 || uv.y < -0.1 || uv.y > 1.1) {
+            t += dt;
+            if (t > tMax) break;
+            continue;
+        }
+
+        float terrainH = worldHeight(uv);
+
+        // Hit terrain?
+        if (p.y <= terrainH && terrainH > WATER_LEVEL) {
+            // Binary search for precise hit
+            float tLo = t - dt, tHi = t;
+            for (int j = 0; j < 8; j++) {
+                float tMid = (tLo + tHi) * 0.5;
+                vec3 pm = ro + rd * tMid;
+                vec2 um = pm.xz + vec2(0.5);
+                float hm = worldHeight(um);
+                if (pm.y <= hm) tHi = tMid; else tLo = tMid;
+            }
+            vec3 pf = ro + rd * tHi;
+            hit.uv = pf.xz + vec2(0.5);
+            hit.height = worldHeight(hit.uv);
+            hit.hitTerrain = true;
+            hit.dist = tHi;
+            return hit;
+        }
+
+        // Hit water surface? (terrain is below water)
+        if (p.y <= WATER_LEVEL && terrainH <= WATER_LEVEL) {
+            // Find exact water intersection
+            float tWater = (ro.y - WATER_LEVEL) / max(-rd.y, 0.0001);
+            vec3 pw = ro + rd * tWater;
+            hit.uv = pw.xz + vec2(0.5);
+            hit.height = WATER_LEVEL;
+            hit.hitWater = true;
+            hit.dist = tWater;
+            return hit;
+        }
+
+        // Adaptive step: bigger steps when far from terrain
+        float gap = p.y - max(terrainH, WATER_LEVEL);
+        dt = max(0.002, min(0.02, gap * 0.5));
+        t += dt;
+        if (t > tMax) break;
+    }
+
+    return hit;
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= u_resolution.x || px.y >= u_resolution.y) return;
 
     float aspect = float(u_resolution.x) / float(u_resolution.y);
+
+    // ── 3D RAY-MARCHED VIEW ──────────────────────────────────
+    if (u_view3d == 1 && u_display_mode == 0) {
+        // Camera setup: orbit around domain center
+        vec3 target = vec3(0.0, 0.01, 0.0); // look at island center (slightly above sea level)
+        float camX = sin(u_cam_orbit) * cos(u_cam_tilt) * u_cam_dist;
+        float camY = sin(u_cam_tilt) * u_cam_dist;
+        float camZ = cos(u_cam_orbit) * cos(u_cam_tilt) * u_cam_dist;
+        vec3 camPos = target + vec3(camX, camY, camZ);
+
+        // Camera basis vectors
+        vec3 forward = normalize(target - camPos);
+        vec3 right = normalize(cross(forward, vec3(0, 1, 0)));
+        vec3 up = cross(right, forward);
+
+        // Screen UV to ray direction
+        float fov = 0.8; // field of view (radians-ish)
+        vec2 screenUV = vec2(float(px.x) / float(u_resolution.x) - 0.5,
+                             float(px.y) / float(u_resolution.y) - 0.5);
+        vec3 rd = normalize(forward + right * screenUV.x * aspect * fov - up * screenUV.y * fov);
+
+        // Ray march
+        RayHit hit = marchRay(camPos, rd);
+
+        if (!hit.hitTerrain && !hit.hitWater) {
+            // Sky gradient
+            float skyT = clamp(rd.y * 2.0 + 0.3, 0.0, 1.0);
+            vec3 skyLow = vec3(0.6, 0.7, 0.85);
+            vec3 skyHigh = vec3(0.25, 0.4, 0.75);
+            float timeAngle = float(u_tick) * 0.004;
+            // Sunset/sunrise tint
+            float sunsetFactor = max(0.0, -rd.y + 0.1) * max(0.0, cos(timeAngle));
+            vec3 skyColor = mix(skyLow, skyHigh, skyT);
+            skyColor = mix(skyColor, vec3(0.9, 0.5, 0.3), sunsetFactor * 0.3);
+            imageStore(outTex, px, vec4(skyColor, 1.0));
+            return;
+        }
+
+        // Get UV on terrain grid
+        vec2 uv = clamp(hit.uv, vec2(0.001), vec2(0.999));
+        vec4 terrain = texture(u_terrain, uv);
+        float elev = terrain.r;
+
+        // Compute normal for lighting
+        float texelSize = 1.0 / float(u_grid_res);
+        float hL = worldHeight(uv - vec2(texelSize, 0));
+        float hR = worldHeight(uv + vec2(texelSize, 0));
+        float hD = worldHeight(uv - vec2(0, texelSize));
+        float hU = worldHeight(uv + vec2(0, texelSize));
+        vec3 normal = normalize(vec3(hL - hR, 2.0 * texelSize, hD - hU));
+
+        // Sun direction
+        float timeAngle = float(u_tick) * 0.004;
+        vec3 sunDir = normalize(vec3(-0.5 + 0.2 * cos(timeAngle), 0.8, -0.3 + 0.2 * sin(timeAngle)));
+        float diffuse = max(dot(normal, sunDir), 0.0);
+        float lighting = 0.3 + 0.7 * diffuse;
+
+        // Read simulation layers at hit point
+        vec4 oceanSfc = texture(u_ocean_sfc, uv);
+        vec4 floraData = texture(u_flora_layer, uv);
+        vec4 reefData = texture(u_reef_layer, uv);
+        vec4 atmoMid = texture(u_atmo_mid_layer, uv);
+        vec4 soilData = texture(u_soil_layer, uv);
+        float cloudDensity = atmoMid.a;
+        float floraDensity = floraData.r;
+        float floraType = floraData.g;
+        float floraHealth = floraData.a;
+        float coralCover = reefData.r;
+        float reefHealth = reefData.a;
+
+        vec3 color;
+
+        if (hit.hitWater) {
+            // Water surface
+            float depth = -elev;
+            float sst = oceanSfc.a;
+
+            // Base water color from depth
+            vec3 deepBlue = vec3(0.02, 0.05, 0.15);
+            vec3 shallowTurq = vec3(0.1, 0.5, 0.6);
+            float depthT = clamp(depth / 200.0, 0.0, 1.0);
+            color = mix(shallowTurq, deepBlue, depthT);
+
+            // Coral visible in shallow
+            if (depth < 15.0 && coralCover > 0.05) {
+                vec3 coral = mix(vec3(0.5, 0.35, 0.2), vec3(0.85, 0.55, 0.25), reefHealth);
+                float transparency = clamp(1.0 - depth / 15.0, 0.0, 0.7);
+                color = mix(color, coral, transparency * coralCover);
+            }
+
+            // Specular highlight
+            vec3 halfDir = normalize(sunDir + normalize(camPos - (hit.uv.x - 0.5, hit.height, hit.uv.y - 0.5)));
+            float spec = pow(max(dot(vec3(0,1,0), halfDir), 0.0), 128.0);
+            color += vec3(1.0, 0.95, 0.85) * spec * 0.5;
+
+            // Fresnel-ish darkening at steep view angles
+            float viewDot = abs(dot(normalize(camPos - vec3(uv.x - 0.5, 0, uv.y - 0.5)), vec3(0,1,0)));
+            color *= 0.5 + 0.5 * viewDot;
+
+            color *= lighting;
+        } else {
+            // Land surface
+            if (elev < 5.0) {
+                color = vec3(0.85, 0.78, 0.58); // beach
+                color *= 0.9 + 0.2 * licHash(uv * 200.0); // sand texture
+            } else {
+                float t = clamp((elev - 5.0) / 800.0, 0.0, 1.0);
+                color = mix(vec3(0.28, 0.5, 0.15), vec3(0.45, 0.38, 0.28), t);
+                if (t > 0.8) color = mix(color, vec3(0.85, 0.85, 0.88), (t - 0.8) / 0.2);
+            }
+
+            // Flora
+            if (floraDensity > 0.01) {
+                vec3 vegColor;
+                if (floraType < 0.5) vegColor = vec3(0.55, 0.72, 0.35);
+                else if (floraType < 1.5) vegColor = vec3(0.15, 0.42, 0.22);
+                else if (floraType < 2.5) vegColor = vec3(0.25, 0.55, 0.35);
+                else if (floraType < 3.5) vegColor = vec3(0.08, 0.38, 0.06);
+                else if (floraType < 4.5) vegColor = vec3(0.12, 0.45, 0.18);
+                else vegColor = vec3(0.48, 0.48, 0.25);
+
+                vegColor *= 0.8 + 0.4 * licHash(uv * 80.0);
+                vegColor *= mix(0.5, 1.0, floraHealth);
+                color = mix(color, vegColor, clamp(floraDensity * 1.8, 0.0, 0.85));
+            }
+
+            // Soil moisture
+            float soilM = soilData.r;
+            if (soilM > 0.1) color *= mix(1.0, 0.8, clamp(soilM, 0.0, 0.2));
+
+            color *= lighting;
+            color *= 0.95 + 0.1 * licHash(uv * 300.0); // micro texture
+        }
+
+        // Clouds
+        if (cloudDensity > 0.03) {
+            float shadow = clamp(cloudDensity * 0.5, 0.0, 0.3);
+            color *= (1.0 - shadow);
+            float cloudNoise = licHash(uv * 20.0 + float(u_tick) * 0.001);
+            vec3 cloudCol = vec3(0.95, 0.95, 0.97);
+            color = mix(color, cloudCol, clamp(cloudDensity * (0.5 + 0.3 * cloudNoise), 0.0, 0.5));
+        }
+
+        // Distance fog
+        float fogT = clamp(hit.dist / 4.0, 0.0, 0.4);
+        color = mix(color, vec3(0.6, 0.65, 0.75), fogT);
+
+        imageStore(outTex, px, vec4(color, 1.0));
+        return;
+    }
+
+)" R"(
+    // ── 2D TOP-DOWN VIEW (original) ──────────────────────────
     vec2 uv;
     uv.x = u_center.x + (float(px.x) / float(u_resolution.x) - 0.5) / u_zoom * aspect;
     uv.y = u_center.y + (float(px.y) / float(u_resolution.y) - 0.5) / u_zoom;

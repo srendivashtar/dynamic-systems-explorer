@@ -549,6 +549,15 @@ void IslandSimulator::compositeDisplay(int w, int h) {
     glUniform1i(glGetUniformLocation(m_compositeProgram, "u_tick"), m_tick);
     glUniform1i(glGetUniformLocation(m_compositeProgram, "u_channel"), m_displayChannel);
 
+    // 3D camera uniforms
+    glUniform1i(glGetUniformLocation(m_compositeProgram, "u_view3d"), m_view3D ? 1 : 0);
+    float orbitRad = m_camOrbit * 3.14159265f / 180.0f;
+    float tiltRad = m_camTilt * 3.14159265f / 180.0f;
+    glUniform1f(glGetUniformLocation(m_compositeProgram, "u_cam_orbit"), orbitRad);
+    glUniform1f(glGetUniformLocation(m_compositeProgram, "u_cam_tilt"), tiltRad);
+    glUniform1f(glGetUniformLocation(m_compositeProgram, "u_cam_dist"), m_camDist);
+    glUniform1f(glGetUniformLocation(m_compositeProgram, "u_cam_height"), m_camHeight);
+
     // Auto-normalization: run minmax reduction on the layer texture
     float normMin = 0.0f, normMax = 1.0f;
     int modeIdx = (int)m_displayMode;
@@ -710,16 +719,33 @@ void IslandSimulator::advanceTick() {
 // ── Interaction ───────────────────────────────────────────────
 
 void IslandSimulator::onScroll(double, double yoff, bool ctrl, bool shift, bool alt) {
-    if (!ctrl && !shift && !alt) {
+    if (m_view3D) {
+        if (ctrl) {
+            // Ctrl+scroll: terrain height exaggeration
+            m_camHeight *= (yoff > 0) ? 1.1f : 0.9f;
+            m_camHeight = std::max(0.1f, std::min(5.0f, m_camHeight));
+        } else {
+            // Scroll: zoom (camera distance)
+            m_camDist *= (yoff > 0) ? 0.9f : 1.1f;
+            m_camDist = std::max(0.5f, std::min(10.0f, m_camDist));
+        }
+    } else {
         m_zoom *= (yoff > 0) ? 1.1 : 0.9;
         m_zoom = std::max(0.5, std::min(50.0, m_zoom));
     }
 }
 
 void IslandSimulator::onDrag(double dx, double dy) {
-    double scale = 1.0 / (m_zoom * m_viewW);
-    m_centerX -= dx * scale;
-    m_centerY += dy * scale;
+    if (m_view3D) {
+        // Drag: orbit camera
+        m_camOrbit += (float)dx * 0.3f;
+        m_camTilt += (float)dy * 0.3f;
+        m_camTilt = std::max(5.0f, std::min(89.0f, m_camTilt));
+    } else {
+        double scale = 1.0 / (m_zoom * m_viewW);
+        m_centerX -= dx * scale;
+        m_centerY += dy * scale;
+    }
 }
 
 // ── Custom UI ─────────────────────────────────────────────────
@@ -803,6 +829,11 @@ void IslandSimulator::drawCustomUI() {
         }
 
         ImGui::Checkbox("Show coastline", &m_showCoastline);
+        ImGui::Checkbox("3D View", &m_view3D);
+        if (m_view3D) {
+            ImGui::SliderFloat("Height scale", &m_camHeight, 0.1f, 5.0f, "%.1f");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Vertical exaggeration. Ctrl+scroll to adjust.");
+        }
     }
 
     // Terrain controls
