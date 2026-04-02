@@ -2111,13 +2111,28 @@ void main() {
                 else color = mix(rockPeak, snow, (t - 0.85) / 0.15);
 
                 // Rock outcrops on steep terrain
+                // Rock outcrops on steep terrain
                 float slopeHere = texture(u_terrain, uv).b;
-                if (slopeHere > 0.5) {
+                if (slopeHere > 0.4) {
                     vec3 rockCol = vec3(0.45, 0.4, 0.35);
                     float rockN = licHash(uv * 150.0);
-                    rockCol *= 0.8 + 0.4 * rockN;
-                    float rockBlend = clamp((slopeHere - 0.5) * 3.0, 0.0, 0.8);
+                    float rockN2 = licHash(uv * 50.0 + 2.2);
+                    rockCol *= 0.7 + 0.3 * rockN + 0.2 * rockN2; // layered rock texture
+                    // Cliff face striations
+                    float strata = sin(elev * 0.3 + licHash(uv * 20.0) * 10.0) * 0.1;
+                    rockCol += strata;
+                    float rockBlend = clamp((slopeHere - 0.4) * 2.5, 0.0, 0.85);
                     color = mix(color, rockCol, rockBlend);
+                }
+
+                // Cliff edge darkening: steep slope transitions create visual depth
+                float edgeDark = clamp(slopeHere * 1.5, 0.0, 0.3);
+                color *= 1.0 - edgeDark * 0.3;
+
+                // Elevation contour hints (subtle)
+                float contour = fract(elev / 100.0);
+                if (contour < 0.03 || contour > 0.97) {
+                    color *= 0.9; // subtle darkening at 100m contour intervals
                 }
             }
 
