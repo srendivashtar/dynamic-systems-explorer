@@ -2484,7 +2484,23 @@ void main() {
             }
         }
 
-        imageStore(outTex, px, vec4(color, 1.0));
+        // ── POST-PROCESSING: Tone mapping + color grading ──
+        // Filmic tone curve (ACES approximation): lifts shadows, compresses highlights
+        vec3 mapped = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
+        mapped = clamp(mapped, 0.0, 1.0);
+
+        // Slight saturation boost for tropical vibrancy
+        float lum = dot(mapped, vec3(0.299, 0.587, 0.114));
+        mapped = mix(vec3(lum), mapped, 1.2); // 20% saturation boost
+        mapped = clamp(mapped, 0.0, 1.0);
+
+        // Vignette: subtle darkening at edges
+        vec2 screenCenter = vec2(float(px.x) / float(u_resolution.x) - 0.5,
+                                  float(px.y) / float(u_resolution.y) - 0.5);
+        float vignette = 1.0 - dot(screenCenter, screenCenter) * 0.5;
+        mapped *= vignette;
+
+        imageStore(outTex, px, vec4(mapped, 1.0));
         return;
     }
 
