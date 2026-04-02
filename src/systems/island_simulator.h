@@ -103,6 +103,9 @@ public:
     GLuint terrainTexture() const { return m_terrainTex; }
     const std::array<SimulationLayer, NUM_LAYERS>& layers() const { return m_layers; }
     int gridRes() const { return m_gridRes; }
+    void setCameraOrbit(float deg) { m_camOrbit = deg; }
+    void setCameraTilt(float deg) { m_camTilt = deg; }
+    void setCameraDist(float d) { m_camDist = d; }
 
 private:
     // Terrain
