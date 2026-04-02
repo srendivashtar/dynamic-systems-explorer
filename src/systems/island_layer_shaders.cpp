@@ -173,9 +173,16 @@ uniform float u_dt;               // physical timestep in seconds
 uniform int u_tick;
 
 const float GRAVITY = 9.81;
-const float FRICTION = 0.001;
-const float CORIOLIS = 0.00005; // approximate for tropics (~15 deg latitude)
-const float WIND_DRAG = 0.001;
+const float FRICTION = 0.002;
+const float CORIOLIS = 0.00005;
+const float WIND_DRAG = 0.003;
+const float PI = 3.14159265;
+
+// Diurnal cycle: returns solar factor 0-1 (0=midnight, 1=noon)
+float solarFactor(int tick) {
+    float timeOfDay = mod(float(tick) * 60.0, 86400.0); // seconds in day, 60s per tick
+    return max(0.0, sin(timeOfDay / 86400.0 * 2.0 * PI - PI * 0.5));
+}
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -190,29 +197,32 @@ void main() {
         return;
     }
 
-    float depth = -elev; // positive depth in meters
+    float depth = -elev;
     float dx = cellSize();
+    float solar = solarFactor(u_tick);
 
     // Read previous state
     vec4 prev = texture(u_ocean_prev, uv);
-    float u = prev.r;  // velocity x
-    float v = prev.g;  // velocity y
-    float h = prev.b;  // wave height perturbation
-    float sst = prev.a; // sea surface temperature
+    float u = prev.r;
+    float v = prev.g;
+    float h = prev.b;
+    float sst = prev.a;
 
-    // Initialize SST on first tick
+    // Initialize SST with latitude-like gradient on first tick
     if (u_tick == 0) {
-        sst = 28.0; // tropical baseline SST in Celsius
+        sst = 26.0 + 4.0 * (1.0 - abs(uv.y - 0.5) * 2.0); // 26-30C, warmest at center
+        // Shallow water is warmer
+        if (depth < 50.0) sst += 1.0;
     }
 
-    // Read neighbor heights for pressure gradient
     vec2 texel = vec2(1.0 / float(u_grid_res));
+
+    // Neighbor heights for pressure gradient
     float hL = texture(u_ocean_prev, uv - vec2(texel.x, 0)).b;
     float hR = texture(u_ocean_prev, uv + vec2(texel.x, 0)).b;
     float hD = texture(u_ocean_prev, uv - vec2(0, texel.y)).b;
     float hU = texture(u_ocean_prev, uv + vec2(0, texel.y)).b;
 
-    // Mask out land neighbors
     float eL = elevation(px + ivec2(-1, 0));
     float eR = elevation(px + ivec2( 1, 0));
     float eD = elevation(px + ivec2( 0,-1));
@@ -222,7 +232,6 @@ void main() {
     if (eD >= 0.0) hD = h;
     if (eU >= 0.0) hU = h;
 
-    // Pressure gradient (implicit-like: damped)
     float dhdx = (hR - hL) / (2.0 * dx);
     float dhdy = (hU - hD) / (2.0 * dx);
 
@@ -234,26 +243,31 @@ void main() {
     float stressU = WIND_DRAG * windU * windSpeed / max(depth, 1.0);
     float stressV = WIND_DRAG * windV * windSpeed / max(depth, 1.0);
 
-    // Semi-implicit momentum update
-    float du = (-GRAVITY * dhdx + stressU - FRICTION * u + CORIOLIS * v) * u_dt;
-    float dv = (-GRAVITY * dhdy + stressV - FRICTION * v - CORIOLIS * u) * u_dt;
+    // Thermal wind: SST gradient drives surface currents (warm water is lighter)
+    float sstL = texture(u_ocean_prev, uv - vec2(texel.x, 0)).a;
+    float sstR = texture(u_ocean_prev, uv + vec2(texel.x, 0)).a;
+    float sstD = texture(u_ocean_prev, uv - vec2(0, texel.y)).a;
+    float sstU = texture(u_ocean_prev, uv + vec2(0, texel.y)).a;
+    float thermalU = -0.001 * (sstR - sstL) / (2.0 * dx);
+    float thermalV = -0.001 * (sstU - sstD) / (2.0 * dx);
 
-    // Damping for stability
+    // Momentum update
+    float du = (-GRAVITY * dhdx + stressU + thermalU - FRICTION * u + CORIOLIS * v) * u_dt;
+    float dv = (-GRAVITY * dhdy + stressV + thermalV - FRICTION * v - CORIOLIS * u) * u_dt;
+
     float damping = 1.0 / (1.0 + FRICTION * u_dt);
     u = (u + du) * damping;
     v = (v + dv) * damping;
 
-    // Clamp velocities for stability
-    float maxVel = dx / u_dt; // CFL limit
+    float maxVel = dx / u_dt;
     u = clamp(u, -maxVel, maxVel);
     v = clamp(v, -maxVel, maxVel);
 
-    // Continuity: wave height update
+    // Continuity
     float uL = texture(u_ocean_prev, uv - vec2(texel.x, 0)).r;
     float uR = texture(u_ocean_prev, uv + vec2(texel.x, 0)).r;
     float vD = texture(u_ocean_prev, uv - vec2(0, texel.y)).g;
     float vU = texture(u_ocean_prev, uv + vec2(0, texel.y)).g;
-    // Mask land
     if (eL >= 0.0) uL = 0.0;
     if (eR >= 0.0) uR = 0.0;
     if (eD >= 0.0) vD = 0.0;
@@ -261,15 +275,45 @@ void main() {
 
     float divergence = ((uR - uL) + (vU - vD)) / (2.0 * dx);
     h -= depth * divergence * u_dt;
+    h *= 0.998;
 
-    // Damp wave height
-    h *= 0.999;
-
-    // SST evolution: solar heating + evaporative cooling
-    float solarHeating = 0.001; // degrees per second (simplified)
-    float evapCooling = 0.0005 * windSpeed;
-    sst += (solarHeating - evapCooling) * u_dt;
+    // SST evolution with diurnal cycle
+    // Solar heating during day, radiative cooling at night
+    float solarHeating = 0.0015 * solar;  // daytime heating
+    float nightCooling = 0.0005 * (1.0 - solar); // nighttime radiative cooling
+    float evapCooling = 0.0003 * windSpeed; // wind-driven evaporative cooling
+    // Shallow water heats/cools faster
+    float depthFactor = 1.0 / (1.0 + depth * 0.01);
+    sst += (solarHeating - nightCooling - evapCooling) * depthFactor * u_dt;
+    // Diffuse SST toward neighbors
+    float sstAvg = (sstL + sstR + sstD + sstU) * 0.25;
+    sst = mix(sst, sstAvg, 0.001);
     sst = clamp(sst, 15.0, 35.0);
+
+    // === BACKGROUND OCEAN GYRE ===
+    // Subtropical gyre: clockwise circulation (southern hemisphere conventions)
+    // Creates persistent currents that the island disrupts
+    vec2 gyreCenter = vec2(0.5, 0.5);
+    vec2 fromCenter = uv - gyreCenter;
+    float gyreDist = length(fromCenter);
+    // Tangential velocity: clockwise rotation, strongest at mid-radius
+    float gyreStrength = 0.5 * gyreDist * exp(-gyreDist * gyreDist * 8.0);
+    float gyreU = -fromCenter.y * gyreStrength * 4.0; // tangential x
+    float gyreV =  fromCenter.x * gyreStrength * 4.0; // tangential y
+    // Add westward equatorial current
+    gyreU += -0.3;
+    // Relax toward gyre background (gentle, so local dynamics dominate near island)
+    u = mix(u, u + gyreU, 0.005);
+    v = mix(v, v + gyreV, 0.005);
+
+    // Boundary forcing: relax edges toward background state
+    float edgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    if (edgeDist < 0.08) {
+        float edgeFactor = 1.0 - edgeDist / 0.08;
+        u = mix(u, gyreU - 0.3, edgeFactor * 0.2); // enforce gyre at boundaries
+        v = mix(v, gyreV, edgeFactor * 0.2);
+        sst = mix(sst, 27.0, edgeFactor * 0.05);
+    }
 
     imageStore(outTex, px, vec4(u, v, h, sst));
 }
@@ -285,14 +329,20 @@ uniform sampler2D u_ocean_surface; // ocean surface (for SST -> evaporation)
 uniform float u_dt;
 uniform int u_tick;
 
-const float PRESSURE_SPEED = 50.0;  // pressure wave propagation (m/s, damped)
-const float FRICTION = 0.005;
+const float PRESSURE_SPEED = 50.0;
+const float FRICTION = 0.008;
 const float CORIOLIS = 0.00005;
-const float EVAP_RATE = 0.00001;    // humidity gain from ocean per second
-const float PRECIP_THRESHOLD = 0.8; // humidity level that triggers rain
+const float EVAP_RATE = 0.00002;
+const float PRECIP_THRESHOLD = 0.7;
+const float PI = 3.14159265;
 
-// Background trade wind (easterly)
-const vec2 TRADE_WIND = vec2(-3.0, 0.5); // m/s, east-to-west with slight north component
+const vec2 TRADE_WIND = vec2(-5.0, 1.0); // stronger trade wind
+
+// Diurnal cycle
+float solarFactor(int tick) {
+    float timeOfDay = mod(float(tick) * 60.0, 86400.0);
+    return max(0.0, sin(timeOfDay / 86400.0 * 2.0 * PI - PI * 0.5));
+}
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -301,8 +351,8 @@ void main() {
     vec2 uv = (vec2(px) + 0.5) / float(u_grid_res);
     float elev = elevation(px);
     float dx = cellSize();
+    float solar = solarFactor(u_tick);
 
-    // Read previous state
     vec4 prev = texture(u_atmo_prev, uv);
     float windU = prev.r;
     float windV = prev.g;
@@ -313,13 +363,25 @@ void main() {
     if (u_tick == 0) {
         windU = TRADE_WIND.x;
         windV = TRADE_WIND.y;
-        humidity = 0.5;
-        pressure = 1013.0; // hPa
+        humidity = 0.6;
+        pressure = 1013.0;
     }
 
     vec2 texel = vec2(1.0 / float(u_grid_res));
 
-    // Pressure gradient
+    // === THERMAL FORCING: Land-sea breeze from differential heating ===
+    vec4 ocean = texture(u_ocean_surface, uv);
+    float sst = ocean.a;
+
+    // Land heats fast during day, cools fast at night. Ocean is stable.
+    float landTemp = 25.0 + 15.0 * solar; // 25C night, 40C noon
+    float oceanTemp = max(sst, 26.0);     // SST, at least 26C
+    float localTemp = (elev >= 0.0) ? landTemp - elev * 0.006 : oceanTemp; // lapse rate on land
+
+    // Thermal pressure: hot air rises -> low pressure
+    float thermalPressure = 1013.0 - (localTemp - 28.0) * 0.5;
+
+    // Pressure gradient from neighbors
     float pL = texture(u_atmo_prev, uv - vec2(texel.x, 0)).a;
     float pR = texture(u_atmo_prev, uv + vec2(texel.x, 0)).a;
     float pD = texture(u_atmo_prev, uv - vec2(0, texel.y)).a;
@@ -328,54 +390,62 @@ void main() {
     float dpdx = (pR - pL) / (2.0 * dx);
     float dpdy = (pU - pD) / (2.0 * dx);
 
-    // Wind from pressure gradient + Coriolis + trade wind relaxation + friction
+    // Wind forcing: pressure gradient + Coriolis + trade wind relaxation
     float du = (-dpdx * PRESSURE_SPEED + CORIOLIS * windV - FRICTION * (windU - TRADE_WIND.x)) * u_dt;
     float dv = (-dpdy * PRESSURE_SPEED - CORIOLIS * windU - FRICTION * (windV - TRADE_WIND.y)) * u_dt;
 
     windU += du;
     windV += dv;
 
-    // Orographic forcing: terrain deflection
+    // Orographic forcing
     if (elev > 0.0) {
-        // Wind slows down over terrain, pushed upward (increases humidity condensation)
         float terrainFactor = clamp(elev / 500.0, 0.0, 1.0);
-        windU *= (1.0 - 0.3 * terrainFactor);
-        windV *= (1.0 - 0.3 * terrainFactor);
+        windU *= (1.0 - 0.4 * terrainFactor);
+        windV *= (1.0 - 0.4 * terrainFactor);
 
         // Orographic lift -> precipitation
         float windSpeed = length(vec2(windU, windV));
         float slopeVal = slope(px);
-        float liftFactor = slopeVal * windSpeed * 0.01;
-        humidity -= liftFactor * u_dt; // moisture drops out as rain
+        float liftFactor = slopeVal * windSpeed * 0.02;
+        humidity -= liftFactor * u_dt;
     }
 
-    // Evaporation from ocean
+    // Evaporation from ocean (stronger during day with solar heating)
     if (elev < 0.0) {
-        vec4 ocean = texture(u_ocean_surface, uv);
-        float sst = ocean.a;
         float windSpeed = length(vec2(windU, windV));
-        float evap = EVAP_RATE * sst * windSpeed;
+        float evap = EVAP_RATE * max(sst - 20.0, 0.0) * (windSpeed + 1.0) * (0.5 + 0.5 * solar);
         humidity += evap * u_dt;
     }
 
-    // Precipitation: humidity above threshold falls as rain
+    // Convective rainfall: humidity above threshold
     if (humidity > PRECIP_THRESHOLD) {
         float excess = humidity - PRECIP_THRESHOLD;
-        humidity -= excess * 0.1 * u_dt; // gradual rainfall
+        // Stronger rain over hot land (thermal convection) during day
+        float convFactor = (elev > 0.0) ? (1.0 + 2.0 * solar) : 1.0;
+        humidity -= excess * 0.2 * convFactor * u_dt;
     }
 
     humidity = clamp(humidity, 0.0, 1.0);
 
-    // Pressure update from convergence/divergence
+    // Pressure: thermal + dynamic
     float uL = texture(u_atmo_prev, uv - vec2(texel.x, 0)).r;
     float uR = texture(u_atmo_prev, uv + vec2(texel.x, 0)).r;
     float vD = texture(u_atmo_prev, uv - vec2(0, texel.y)).g;
     float vU = texture(u_atmo_prev, uv + vec2(0, texel.y)).g;
     float divergence = ((uR - uL) + (vU - vD)) / (2.0 * dx);
     pressure -= PRESSURE_SPEED * divergence * u_dt;
+    // Relax toward thermal equilibrium pressure
+    pressure = mix(pressure, thermalPressure, 0.01 * u_dt);
 
-    // Relax pressure toward baseline
-    pressure = mix(pressure, 1013.0, 0.001 * u_dt);
+    // === BOUNDARY FORCING: Sustained trade wind at edges ===
+    float edgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    if (edgeDist < 0.08) {
+        float edgeFactor = 1.0 - edgeDist / 0.08;
+        windU = mix(windU, TRADE_WIND.x, edgeFactor * 0.3);
+        windV = mix(windV, TRADE_WIND.y, edgeFactor * 0.3);
+        humidity = mix(humidity, 0.6, edgeFactor * 0.2);
+        pressure = mix(pressure, 1013.0, edgeFactor * 0.2);
+    }
 
     imageStore(outTex, px, vec4(windU, windV, humidity, pressure));
 }
@@ -940,22 +1010,32 @@ void main() {
         float value;
 
         if (u_display_mode == 1) {
-            // Ocean surface: show current speed
-            value = clamp(length(layerData.rg) / 3.0, 0.0, 1.0);
+            // Ocean surface: SST as color (blue=cold, red=hot), brightness = current speed
+            float sst = layerData.a;
+            float speed = length(layerData.rg);
+            // Map SST 20-32C to 0-1
+            value = clamp((sst - 20.0) / 12.0, 0.0, 1.0);
+            // Brighten with current speed so you can see flow
+            value = mix(value, min(value + 0.3, 1.0), clamp(speed / 2.0, 0.0, 0.5));
         } else if (u_display_mode == 2) {
-            // Ocean mid: show current speed
-            value = clamp(length(layerData.rg) / 1.0, 0.0, 1.0);
+            // Ocean mid: temperature
+            float temp = layerData.b;
+            value = clamp((temp - 5.0) / 20.0, 0.0, 1.0);
         } else if (u_display_mode == 3) {
-            // Ocean deep: show sediment load
-            value = clamp(layerData.b * 10.0, 0.0, 1.0);
+            // Ocean deep: sediment load + current
+            float sediment = layerData.b;
+            float speed = length(layerData.rg);
+            value = clamp(sediment * 5.0 + speed * 2.0, 0.0, 1.0);
         } else if (u_display_mode == 4) {
-            // Atmo surface: show wind speed
-            value = clamp(length(layerData.rg) / 10.0, 0.0, 1.0);
+            // Atmo surface: humidity as color, wind speed as brightness
+            float humidity = layerData.b;
+            float windSpeed = length(layerData.rg);
+            value = clamp(humidity + windSpeed * 0.02, 0.0, 1.0);
         } else if (u_display_mode == 5) {
-            // Atmo mid: show cloud density
-            value = clamp(layerData.a, 0.0, 1.0);
+            // Atmo mid: cloud density (white = cloudy)
+            value = clamp(layerData.a * 2.0, 0.0, 1.0);
         } else if (u_display_mode == 6) {
-            // Atmo upper: show pressure deviation from 1013
+            // Atmo upper: pressure (low=warm colors, high=cool)
             value = clamp((layerData.b - 1000.0) / 26.0, 0.0, 1.0);
         } else if (u_display_mode == 7) {
             // Soil: show moisture
