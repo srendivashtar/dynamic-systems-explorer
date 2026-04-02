@@ -18,6 +18,15 @@ add_executable(diagnostic_test
 target_include_directories(diagnostic_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(diagnostic_test PRIVATE imgui_lib implot_lib glad_gl glfw glm::glm stb_lib)
 
+add_executable(render_analysis
+    render_analysis.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/island_simulator.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/island_layer_shaders.cpp
+    ${CMAKE_SOURCE_DIR}/src/render/colormap.cpp
+)
+target_include_directories(render_analysis PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(render_analysis PRIVATE imgui_lib implot_lib glad_gl glfw glm::glm stb_lib)
+
 add_executable(island_integration_test
     island_integration_test.cpp
     ${CMAKE_SOURCE_DIR}/src/systems/island_simulator.cpp

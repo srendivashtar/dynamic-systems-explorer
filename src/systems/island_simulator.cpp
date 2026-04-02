@@ -688,7 +688,16 @@ void IslandSimulator::dispatchCompute(int w, int h) {
         m_preseedProgress += toRun;
         if (m_preseedProgress >= m_preseedTicks) {
             m_preseeding = false;
-            m_playing = false; // pause after preseed so user can explore
+            m_playing = false;
+            // Snap to morning (6am) so the user sees the island in daylight
+            // Diurnal cycle: 1440 ticks = 24 hours. 6am = tick 360 into a day.
+            int tickInDay = m_tick % 1440;
+            int morningTick = 360;
+            if (tickInDay > morningTick + 100) {
+                m_tick += (1440 - tickInDay + morningTick); // advance to next morning
+            } else if (tickInDay < morningTick - 100) {
+                m_tick += (morningTick - tickInDay); // advance to this morning
+            }
         }
         // Still composite so user sees progress
         compositeDisplay(w, h);

@@ -159,8 +159,8 @@ private:
     // 3D camera (orbit around island)
     bool m_view3D = true;
     float m_camOrbit = 45.0f;     // horizontal angle (degrees)
-    float m_camTilt = 35.0f;      // vertical angle (degrees, 0=horizon, 90=top-down)
-    float m_camDist = 1.5f;       // distance from center (in domain units)
+    float m_camTilt = 75.0f;      // nearly top-down to show island clearly
+    float m_camDist = 0.8f;       // closer default to fill viewport with island
     float m_camHeight = 0.15f;    // reduced vertical exaggeration for realistic proportions
 
     // Params (sliders)

@@ -1594,7 +1594,10 @@ void main() {
     // ── 3D RAY-MARCHED VIEW ──────────────────────────────────
     if (u_view3d == 1 && u_display_mode == 0) {
         // Camera setup: orbit around domain center
-        vec3 target = vec3(u_center.x - 0.5, 0.01, u_center.y - 0.5); // look-at follows pan (WASD)
+        // Look at terrain center at its actual height (not sea level)
+        vec2 targetUV = vec2(u_center.x, u_center.y);
+        float targetH = worldHeight(targetUV);
+        vec3 target = vec3(u_center.x - 0.5, max(targetH, 0.0), u_center.y - 0.5);
         float camX = sin(u_cam_orbit) * cos(u_cam_tilt) * u_cam_dist;
         float camY = sin(u_cam_tilt) * u_cam_dist;
         float camZ = cos(u_cam_orbit) * cos(u_cam_tilt) * u_cam_dist;
@@ -1777,9 +1780,13 @@ void main() {
         // Day/night lighting: sun + moon blend
         float sunDiffuse = max(dot(normal, sunDir), 0.0);
         float moonDiffuse = max(dot(normal, moonDir), 0.0);
-        float dayLight = 0.3 + 0.7 * sunDiffuse;
-        float nightLight = 0.15 + 0.25 * moonDiffuse; // bright moonlight — can see terrain
-        float lighting = mix(nightLight, dayLight, dayFactor);
+        // Lighting as vec3: warm sunlight, no blue bias on land
+        vec3 dayAmbient = vec3(0.4, 0.38, 0.3); // warm ambient
+        vec3 dayDirect = vec3(1.0, 0.9, 0.7) * sunDiffuse; // warm golden sunlight
+        vec3 nightAmbient = vec3(0.1, 0.12, 0.18); // cool moonlight ambient
+        vec3 nightDirect = vec3(0.15, 0.2, 0.3) * moonDiffuse; // blue moonlight
+        vec3 lightColor = mix(nightAmbient + nightDirect, dayAmbient + dayDirect, dayFactor);
+        float lighting = (lightColor.r + lightColor.g + lightColor.b) / 3.0;
 
         // Read simulation layers at hit point
         vec4 oceanSfc = texture(u_ocean_sfc, uv);
@@ -1946,7 +1953,7 @@ void main() {
             float soilM = soilData.r;
             if (soilM > 0.1) color *= mix(1.0, 0.8, clamp(soilM, 0.0, 0.2));
 
-            color *= lighting;
+            color *= lightColor; // colored lighting preserves green hues
             color *= 0.95 + 0.1 * licHash(uv * 300.0); // micro texture
         }
 
@@ -1956,11 +1963,10 @@ void main() {
             color = mix(color, color * vec3(1.15, 0.85, 0.7), twilightFactor * 0.35);
         }
 
-        // Subtle night blue shift (moonlight is blue-ish)
-        if (dayFactor < 0.5) {
-            float nightStr = 1.0 - dayFactor * 2.0; // 0 at day, 1 at night
-            vec3 moonTint = color * vec3(0.7, 0.8, 1.0); // gentle blue shift, keep brightness
-            color = mix(color, moonTint, nightStr * 0.4); // only 40% shift
+        // Very subtle night blue shift — only in deep night
+        if (dayFactor < 0.15) {
+            vec3 moonTint = color * vec3(0.85, 0.9, 1.0); // barely noticeable blue shift
+            color = mix(color, moonTint, (1.0 - dayFactor / 0.15) * 0.2);
         }
 
         // Cloud shadow on surface — subtle, only visible for dense clouds
@@ -2031,8 +2037,9 @@ void main() {
             // Layer definitions: base/top in real meters, converted to world units
             // Low: 50-400m, Mid: 400-1200m, High: 1500-2500m
             float mToWorld = hs / (DOMAIN_SIZE * u_cam_height);
-            float layerBases[3] = float[3](50.0 * mToWorld, 400.0 * mToWorld, 1500.0 * mToWorld);
-            float layerTops[3]  = float[3](400.0 * mToWorld, 1200.0 * mToWorld, 2500.0 * mToWorld);
+            // Lowered cloud altitudes to interact with terrain
+            float layerBases[3] = float[3](20.0 * mToWorld, 200.0 * mToWorld, 800.0 * mToWorld);
+            float layerTops[3]  = float[3](250.0 * mToWorld, 700.0 * mToWorld, 1500.0 * mToWorld);
             int layerSteps[3] = int[3](10, 8, 5); // more steps for low layer
 
             for (int layer = 0; layer < 3; layer++) {
