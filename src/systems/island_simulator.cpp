@@ -121,6 +121,10 @@ void IslandSimulator::rebuildParams() {
         "Width of the shallow reef shelf around the island."});
     m_params.push_back({"bay_depth", 0.0, 0.5, 0.2, (double)m_bayDepth,
         "How deeply bays indent the coastline. Higher values create more irregular coasts."});
+    m_params.push_back({"current_dir", 0, 360, 225, (double)m_currentDir,
+        "Direction the ocean current comes FROM in degrees. 0=N, 90=E, 180=S, 270=W. Default 225=SW."});
+    m_params.push_back({"current_speed", 0.0, 2.0, 0.5, (double)m_currentSpeed,
+        "Background ocean current speed in m/s. Creates steady flow that the island disrupts."});
     m_params.push_back({"ticks_per_frame", 1, 100, 1, (double)m_ticksPerFrame,
         "Simulation speed. Each tick = 60 seconds of simulated time."});
 }
@@ -136,6 +140,8 @@ void IslandSimulator::setParam(const std::string& name, double value) {
     else if (name == "reef_width") { m_reefWidth = (float)value; m_terrainDirty = true; }
     else if (name == "bay_depth") { m_bayDepth = (float)value; m_terrainDirty = true; }
     else if (name == "ticks_per_frame") { m_ticksPerFrame = (int)value; }
+    else if (name == "current_dir") { m_currentDir = (float)value; }
+    else if (name == "current_speed") { m_currentSpeed = (float)value; }
 }
 
 void IslandSimulator::reset() {
@@ -277,6 +283,11 @@ void IslandSimulator::dispatchLayer(SimulationLayer& layer) {
         glActiveTexture(GL_TEXTURE0 + texUnit);
         glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::AtmoSurface].readTex());
         glUniform1i(glGetUniformLocation(layer.program, "u_atmo_surface"), texUnit++);
+        // Current direction and speed
+        float dirRad = m_currentDir * 3.14159265f / 180.0f;
+        float cu = -m_currentSpeed * std::sin(dirRad); // convert "from" direction to velocity vector
+        float cv = -m_currentSpeed * std::cos(dirRad);
+        glUniform2f(glGetUniformLocation(layer.program, "u_bg_current"), cu, cv);
     } else if (layer.id == LayerId::AtmoSurface) {
         // Previous atmo state
         glActiveTexture(GL_TEXTURE0 + texUnit);
@@ -432,6 +443,7 @@ void IslandSimulator::compositeDisplay(int w, int h) {
     glUniform2i(glGetUniformLocation(m_compositeProgram, "u_resolution"), w, h);
     glUniform2f(glGetUniformLocation(m_compositeProgram, "u_center"), (float)m_centerX, (float)m_centerY);
     glUniform1f(glGetUniformLocation(m_compositeProgram, "u_zoom"), (float)m_zoom);
+    glUniform1i(glGetUniformLocation(m_compositeProgram, "u_tick"), m_tick);
 
     glDispatchCompute((w + 15) / 16, (h + 15) / 16, 1);
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);

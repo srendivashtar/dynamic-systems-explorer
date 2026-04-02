@@ -171,6 +171,7 @@ uniform sampler2D u_ocean_prev;   // previous ocean surface state
 uniform sampler2D u_atmo_surface; // atmosphere surface (wind)
 uniform float u_dt;               // physical timestep in seconds
 uniform int u_tick;
+uniform vec2 u_bg_current;       // background current velocity (m/s), from current_dir param
 
 const float GRAVITY = 0.1;         // reduced — full gravity with dt=60s is unstable, this gives gentle height response
 const float FRICTION = 0.02;       // stronger friction for stability
@@ -291,28 +292,18 @@ void main() {
     sst = mix(sst, sstAvg, 0.001);
     sst = clamp(sst, 15.0, 35.0);
 
-    // === BACKGROUND OCEAN GYRE ===
-    // Subtropical gyre: clockwise circulation (southern hemisphere conventions)
-    // Creates persistent currents that the island disrupts
-    vec2 gyreCenter = vec2(0.5, 0.5);
-    vec2 fromCenter = uv - gyreCenter;
-    float gyreDist = length(fromCenter);
-    // Tangential velocity: clockwise rotation, strongest at mid-radius
-    float gyreStrength = 0.5 * gyreDist * exp(-gyreDist * gyreDist * 8.0);
-    float gyreU = -fromCenter.y * gyreStrength * 4.0; // tangential x
-    float gyreV =  fromCenter.x * gyreStrength * 4.0; // tangential y
-    // Add westward equatorial current
-    gyreU += -0.3;
-    // Relax toward gyre background (gentle, so local dynamics dominate near island)
-    u = mix(u, u + gyreU, 0.005);
-    v = mix(v, v + gyreV, 0.005);
+    // === BACKGROUND CURRENT (parameterized direction + speed) ===
+    // u_bg_current is a vec2 velocity set from current_dir and current_speed params
+    // Gentle relaxation toward background everywhere
+    u = mix(u, u_bg_current.x, 0.01);
+    v = mix(v, u_bg_current.y, 0.01);
 
-    // Boundary forcing: relax edges toward background state
+    // Boundary forcing: strongly enforce background current at edges
     float edgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    if (edgeDist < 0.08) {
-        float edgeFactor = 1.0 - edgeDist / 0.08;
-        u = mix(u, gyreU - 0.3, edgeFactor * 0.2); // enforce gyre at boundaries
-        v = mix(v, gyreV, edgeFactor * 0.2);
+    if (edgeDist < 0.1) {
+        float edgeFactor = 1.0 - edgeDist / 0.1;
+        u = mix(u, u_bg_current.x, edgeFactor * 0.3);
+        v = mix(v, u_bg_current.y, edgeFactor * 0.3);
         sst = mix(sst, 27.0, edgeFactor * 0.05);
     }
 
@@ -964,25 +955,103 @@ void main() {
 
 std::string buildCompositeShaderBody() {
     return R"(
-uniform sampler2D u_layer;      // the layer to display
+uniform sampler2D u_layer;
 uniform int u_display_mode;     // 0=terrain, 1+=layers
 uniform sampler1D u_colormap;
 uniform int u_show_coastline;
 uniform ivec2 u_resolution;
 uniform vec2 u_center;
 uniform float u_zoom;
+uniform int u_tick;
+
+// ── Hash noise for LIC ────────────────────────────────────────
+float licHash(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(443.897, 441.423, 437.195));
+    p3 += dot(p3, p3.yzx + 19.19);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+// ── Line Integral Convolution ─────────────────────────────────
+// Traces streamlines through the velocity field and averages noise
+// along the path to create directional streaks.
+float computeLIC(vec2 uv, vec2 vel, float pixelSize) {
+    float speed = length(vel);
+    if (speed < 0.0001) return licHash(uv * 200.0); // no flow: just noise
+
+    vec2 dir = vel / speed;
+    float sum = 0.0;
+    float weight = 0.0;
+
+    // Trace forward and backward along streamline
+    const int LIC_STEPS = 20;
+    float stepSize = pixelSize * 1.5; // step in UV space
+
+    vec2 pos = uv;
+    for (int i = 0; i < LIC_STEPS; i++) {
+        float w = 1.0 - float(i) / float(LIC_STEPS); // taper weight
+        sum += licHash(pos * 200.0) * w;
+        weight += w;
+        // Advect forward: read velocity at current position
+        vec2 localVel = texture(u_layer, pos).rg;
+        float localSpeed = length(localVel);
+        if (localSpeed > 0.0001) {
+            pos += normalize(localVel) * stepSize;
+        } else {
+            pos += dir * stepSize;
+        }
+        pos = clamp(pos, vec2(0.001), vec2(0.999));
+    }
+
+    // Backward trace
+    pos = uv;
+    for (int i = 0; i < LIC_STEPS; i++) {
+        float w = 1.0 - float(i) / float(LIC_STEPS);
+        sum += licHash(pos * 200.0) * w;
+        weight += w;
+        vec2 localVel = texture(u_layer, pos).rg;
+        float localSpeed = length(localVel);
+        if (localSpeed > 0.0001) {
+            pos -= normalize(localVel) * stepSize;
+        } else {
+            pos -= dir * stepSize;
+        }
+        pos = clamp(pos, vec2(0.001), vec2(0.999));
+    }
+
+    return sum / max(weight, 0.001);
+}
+
+// ── Check if this display mode has velocity in channels RG ────
+bool isVelocityLayer(int mode) {
+    return mode == 1 || mode == 2 || mode == 3 ||  // ocean layers
+           mode == 4 || mode == 5 || mode == 6;     // atmo layers
+}
+
+// ── Get scalar value for colormap ─────────────────────────────
+float getScalarValue(int mode, vec4 data) {
+    if (mode == 1) return clamp((data.a - 20.0) / 12.0, 0.0, 1.0);          // Ocean surface: SST
+    if (mode == 2) return clamp((data.b - 5.0) / 20.0, 0.0, 1.0);           // Ocean mid: temp
+    if (mode == 3) return clamp(data.b * 5.0 + length(data.rg) * 2.0, 0.0, 1.0); // Ocean deep: sediment
+    if (mode == 4) return clamp(data.b, 0.0, 1.0);                           // Atmo surface: humidity
+    if (mode == 5) return clamp(data.a * 2.0, 0.0, 1.0);                     // Atmo mid: clouds
+    if (mode == 6) return clamp((data.b - 1000.0) / 26.0, 0.0, 1.0);        // Atmo upper: pressure
+    if (mode == 7) return clamp(data.r, 0.0, 1.0);                           // Soil: moisture
+    if (mode == 8) return clamp(data.r, 0.0, 1.0);                           // Flora: density
+    if (mode == 9) return clamp(data.r, 0.0, 1.0);                           // Fauna: population
+    if (mode == 10) return clamp(data.a, 0.0, 1.0);                          // Reef: health
+    if (mode == 11) return clamp(data.r, 0.0, 1.0);                          // Pelagic: density
+    return clamp(data.r * 0.5 + 0.5, 0.0, 1.0);
+}
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= u_resolution.x || px.y >= u_resolution.y) return;
 
-    // Map viewport pixel to grid UV
     float aspect = float(u_resolution.x) / float(u_resolution.y);
     vec2 uv;
     uv.x = u_center.x + (float(px.x) / float(u_resolution.x) - 0.5) / u_zoom * aspect;
     uv.y = u_center.y + (float(px.y) / float(u_resolution.y) - 0.5) / u_zoom;
 
-    // Out of bounds: dark
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         imageStore(outTex, px, vec4(0.05, 0.05, 0.08, 1.0));
         return;
@@ -995,80 +1064,49 @@ void main() {
     if (u_display_mode == 0) {
         // Terrain visualization
         if (elev < -100.0) {
-            color = vec4(0.02, 0.05, 0.2, 1.0);  // deep ocean
+            color = vec4(0.02, 0.05, 0.2, 1.0);
         } else if (elev < -5.0) {
             float t = clamp((elev + 100.0) / 95.0, 0.0, 1.0);
-            color = mix(vec4(0.02, 0.05, 0.2, 1.0), vec4(0.1, 0.3, 0.6, 1.0), t); // shallow ocean
+            color = mix(vec4(0.02, 0.05, 0.2, 1.0), vec4(0.1, 0.3, 0.6, 1.0), t);
         } else if (elev < 0.0) {
-            color = vec4(0.15, 0.5, 0.7, 1.0); // reef shelf
+            color = vec4(0.15, 0.5, 0.7, 1.0);
         } else if (elev < 50.0) {
-            color = vec4(0.76, 0.7, 0.5, 1.0); // beach
+            color = vec4(0.76, 0.7, 0.5, 1.0);
         } else if (elev < 400.0) {
             float t = clamp((elev - 50.0) / 350.0, 0.0, 1.0);
-            color = mix(vec4(0.2, 0.6, 0.15, 1.0), vec4(0.1, 0.4, 0.08, 1.0), t); // vegetation
+            color = mix(vec4(0.2, 0.6, 0.15, 1.0), vec4(0.1, 0.4, 0.08, 1.0), t);
         } else {
             float t = clamp((elev - 400.0) / 600.0, 0.0, 1.0);
-            color = mix(vec4(0.4, 0.35, 0.25, 1.0), vec4(0.95, 0.95, 0.97, 1.0), t); // rock to snow
+            color = mix(vec4(0.4, 0.35, 0.25, 1.0), vec4(0.95, 0.95, 0.97, 1.0), t);
         }
     } else {
-        // Layer visualization via colormap
         vec4 layerData = texture(u_layer, uv);
-        float value;
-
-        if (u_display_mode == 1) {
-            // Ocean surface: SST as color (blue=cold, red=hot), brightness = current speed
-            float sst = layerData.a;
-            float speed = length(layerData.rg);
-            // Map SST 20-32C to 0-1
-            value = clamp((sst - 20.0) / 12.0, 0.0, 1.0);
-            // Brighten with current speed so you can see flow
-            value = mix(value, min(value + 0.3, 1.0), clamp(speed / 2.0, 0.0, 0.5));
-        } else if (u_display_mode == 2) {
-            // Ocean mid: temperature
-            float temp = layerData.b;
-            value = clamp((temp - 5.0) / 20.0, 0.0, 1.0);
-        } else if (u_display_mode == 3) {
-            // Ocean deep: sediment load + current
-            float sediment = layerData.b;
-            float speed = length(layerData.rg);
-            value = clamp(sediment * 5.0 + speed * 2.0, 0.0, 1.0);
-        } else if (u_display_mode == 4) {
-            // Atmo surface: humidity as color, wind speed as brightness
-            float humidity = layerData.b;
-            float windSpeed = length(layerData.rg);
-            value = clamp(humidity + windSpeed * 0.02, 0.0, 1.0);
-        } else if (u_display_mode == 5) {
-            // Atmo mid: cloud density (white = cloudy)
-            value = clamp(layerData.a * 2.0, 0.0, 1.0);
-        } else if (u_display_mode == 6) {
-            // Atmo upper: pressure (low=warm colors, high=cool)
-            value = clamp((layerData.b - 1000.0) / 26.0, 0.0, 1.0);
-        } else if (u_display_mode == 7) {
-            // Soil: show moisture
-            value = clamp(layerData.r, 0.0, 1.0);
-        } else if (u_display_mode == 8) {
-            // Flora: show density
-            value = clamp(layerData.r, 0.0, 1.0);
-        } else if (u_display_mode == 9) {
-            // Fauna: show population
-            value = clamp(layerData.r, 0.0, 1.0);
-        } else if (u_display_mode == 10) {
-            // Reef: show reef health
-            value = clamp(layerData.a, 0.0, 1.0);
-        } else if (u_display_mode == 11) {
-            // Pelagic: show visitor density
-            value = clamp(layerData.r, 0.0, 1.0);
-        } else {
-            // Default: channel 0 normalized
-            value = clamp(layerData.r * 0.5 + 0.5, 0.0, 1.0);
-        }
-
+        float value = getScalarValue(u_display_mode, layerData);
         color = texture(u_colormap, value);
+
+        // Apply LIC for velocity layers — streaks show flow direction
+        if (isVelocityLayer(u_display_mode)) {
+            vec2 vel = layerData.rg;
+            float speed = length(vel);
+            float pixelSize = 1.0 / (float(u_grid_res) * u_zoom);
+
+            float lic = computeLIC(uv, vel, pixelSize);
+
+            // Modulate color by LIC: streaks darken/brighten the colormap
+            // Stronger effect where flow is faster
+            float licStrength = clamp(speed * 2.0, 0.0, 0.8);
+            float licMod = mix(1.0, lic * 1.5 + 0.25, licStrength);
+            color.rgb *= licMod;
+
+            // Also add speed to brightness so stagnant areas are dimmer
+            float speedBright = clamp(speed * 0.5, 0.05, 1.0);
+            color.rgb *= mix(0.3, 1.0, speedBright);
+        }
     }
 
     // Coastline overlay
     if (u_show_coastline == 1) {
-        float coast = terrain.a; // distance to coast
+        float coast = terrain.a;
         if (coast < 0.02) {
             color = mix(color, vec4(1.0, 1.0, 1.0, 1.0), 0.5 * smoothstep(0.02, 0.0, coast));
         }
