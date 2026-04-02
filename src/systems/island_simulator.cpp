@@ -526,6 +526,21 @@ void IslandSimulator::compositeDisplay(int w, int h) {
     glBindTexture(GL_TEXTURE_1D, m_colormap.texture());
     glUniform1i(glGetUniformLocation(m_compositeProgram, "u_colormap"), 3);
 
+    // Bind all layer textures for the full island composite view (terrain mode)
+    auto bindLayer = [&](int unit, const char* name, LayerId id) {
+        glActiveTexture(GL_TEXTURE0 + unit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)id].readTex());
+        glUniform1i(glGetUniformLocation(m_compositeProgram, name), unit);
+    };
+    bindLayer(4, "u_ocean_sfc", LayerId::OceanSurface);
+    bindLayer(5, "u_atmo_sfc", LayerId::AtmoSurface);
+    bindLayer(6, "u_atmo_mid_layer", LayerId::AtmoMid);
+    bindLayer(7, "u_soil_layer", LayerId::Soil);
+    bindLayer(8, "u_flora_layer", LayerId::Flora);
+    bindLayer(9, "u_fauna_layer", LayerId::Fauna);
+    bindLayer(10, "u_reef_layer", LayerId::Reef);
+    bindLayer(11, "u_pelagic_layer", LayerId::Pelagic);
+
     glUniform1i(glGetUniformLocation(m_compositeProgram, "u_display_mode"), modeInt);
     glUniform1i(glGetUniformLocation(m_compositeProgram, "u_show_coastline"), m_showCoastline ? 1 : 0);
     glUniform2i(glGetUniformLocation(m_compositeProgram, "u_resolution"), w, h);

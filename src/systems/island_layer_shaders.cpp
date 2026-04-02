@@ -1124,6 +1124,16 @@ uniform int u_tick;
 uniform int u_channel;       // 0=composite, 1=R, 2=G, 3=B, 4=A
 uniform vec2 u_norm_range;   // min/max from reduction pass (auto-normalized)
 
+// All-layers samplers for terrain composite view
+uniform sampler2D u_ocean_sfc;   // ocean surface: vel.xy, wave_h, SST
+uniform sampler2D u_atmo_sfc;    // atmo surface: wind.xy, humidity, pressure
+uniform sampler2D u_atmo_mid_layer; // atmo mid: wind.xy, moisture, cloud_density
+uniform sampler2D u_soil_layer;  // soil: moisture, nutrients, erosion, sediment
+uniform sampler2D u_flora_layer; // flora: density, type, canopy, health
+uniform sampler2D u_fauna_layer; // fauna: population, species, migration, stress
+uniform sampler2D u_reef_layer;  // reef: coral, algae, inverts, health
+uniform sampler2D u_pelagic_layer; // pelagic: density, species, migration, feeding
+
 // ── Hash noise for LIC ────────────────────────────────────────
 float licHash(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * vec3(443.897, 441.423, 437.195));
@@ -1222,22 +1232,126 @@ void main() {
     vec4 color;
 
     if (u_display_mode == 0) {
-        // Terrain visualization
+        // ── FULL ISLAND COMPOSITE VIEW ────────────────────────
+        // Read all layer data at this position
+        vec4 oceanSfc = texture(u_ocean_sfc, uv);
+        vec4 atmoSfc  = texture(u_atmo_sfc, uv);
+        vec4 atmoMid  = texture(u_atmo_mid_layer, uv);
+        vec4 soilData = texture(u_soil_layer, uv);
+        vec4 floraData = texture(u_flora_layer, uv);
+        vec4 faunaData = texture(u_fauna_layer, uv);
+        vec4 reefData  = texture(u_reef_layer, uv);
+        vec4 pelagicData = texture(u_pelagic_layer, uv);
+
+        float sst = oceanSfc.a;
+        float waveH = oceanSfc.b;
+        float oceanSpeed = length(oceanSfc.rg);
+        float humidity = atmoSfc.b;
+        float cloudDensity = atmoMid.a;
+        float soilMoisture = soilData.r;
+        float floraDensity = floraData.r;
+        float floraType = floraData.g;
+        float floraHealth = floraData.a;
+        float faunaPop = faunaData.r;
+        float coralCover = reefData.r;
+        float reefHealth = reefData.a;
+        float pelagicDensity = pelagicData.r;
+
+        // === BASE: terrain elevation coloring ===
         if (elev < -100.0) {
-            color = vec4(0.02, 0.05, 0.2, 1.0);
-        } else if (elev < -5.0) {
-            float t = clamp((elev + 100.0) / 95.0, 0.0, 1.0);
-            color = mix(vec4(0.02, 0.05, 0.2, 1.0), vec4(0.1, 0.3, 0.6, 1.0), t);
+            // Deep ocean: SST tints blue (cold=dark, warm=lighter)
+            float warmth = clamp((sst - 20.0) / 12.0, 0.0, 1.0);
+            color = mix(vec4(0.01, 0.03, 0.12, 1.0), vec4(0.05, 0.12, 0.35, 1.0), warmth);
+        } else if (elev < -30.0) {
+            // Mid ocean: SST coloring + current streaks via LIC
+            float warmth = clamp((sst - 20.0) / 12.0, 0.0, 1.0);
+            color = mix(vec4(0.02, 0.06, 0.18, 1.0), vec4(0.08, 0.2, 0.5, 1.0), warmth);
         } else if (elev < 0.0) {
-            color = vec4(0.15, 0.5, 0.7, 1.0);
-        } else if (elev < 50.0) {
-            color = vec4(0.76, 0.7, 0.5, 1.0);
-        } else if (elev < 400.0) {
-            float t = clamp((elev - 50.0) / 350.0, 0.0, 1.0);
-            color = mix(vec4(0.2, 0.6, 0.15, 1.0), vec4(0.1, 0.4, 0.08, 1.0), t);
+            // Shallow / reef zone
+            float shallowT = clamp((elev + 30.0) / 30.0, 0.0, 1.0);
+            vec4 shallowColor = mix(vec4(0.08, 0.2, 0.5, 1.0), vec4(0.1, 0.55, 0.65, 1.0), shallowT);
+            // Reef tints toward coral colors
+            if (coralCover > 0.05) {
+                vec4 coralColor = mix(vec4(0.6, 0.4, 0.2, 1.0), vec4(0.9, 0.6, 0.3, 1.0), reefHealth);
+                shallowColor = mix(shallowColor, coralColor, coralCover * 0.6);
+            }
+            color = shallowColor;
+        } else if (elev < 10.0) {
+            // Beach
+            color = vec4(0.85, 0.8, 0.6, 1.0);
+            // Wet beach from soil moisture
+            if (soilMoisture > 0.1) {
+                color = mix(color, vec4(0.6, 0.55, 0.4, 1.0), clamp(soilMoisture, 0.0, 0.5));
+            }
         } else {
-            float t = clamp((elev - 400.0) / 600.0, 0.0, 1.0);
-            color = mix(vec4(0.4, 0.35, 0.25, 1.0), vec4(0.95, 0.95, 0.97, 1.0), t);
+            // Land: base from elevation
+            float t = clamp((elev - 10.0) / 500.0, 0.0, 1.0);
+            vec4 lowland = vec4(0.4, 0.55, 0.2, 1.0);   // green lowland
+            vec4 highland = vec4(0.35, 0.3, 0.2, 1.0);   // brown highland
+            vec4 peak = vec4(0.7, 0.7, 0.72, 1.0);       // grey rock/snow
+            if (t < 0.6) {
+                color = mix(lowland, highland, t / 0.6);
+            } else {
+                color = mix(highland, peak, (t - 0.6) / 0.4);
+            }
+        }
+
+        // === OVERLAY: Flora on land ===
+        if (elev > 0.0 && floraDensity > 0.01) {
+            // Color by vegetation type
+            vec4 vegColor;
+            if (floraType < 0.5) vegColor = vec4(0.5, 0.7, 0.3, 1.0);       // strand
+            else if (floraType < 1.5) vegColor = vec4(0.2, 0.5, 0.25, 1.0);  // mangrove
+            else if (floraType < 2.5) vegColor = vec4(0.3, 0.6, 0.4, 1.0);   // wetland
+            else if (floraType < 3.5) vegColor = vec4(0.1, 0.45, 0.08, 1.0); // rainforest
+            else if (floraType < 4.5) vegColor = vec4(0.15, 0.5, 0.2, 1.0);  // cloud forest
+            else vegColor = vec4(0.5, 0.5, 0.25, 1.0);                       // scrub
+
+            // Darken unhealthy vegetation
+            vegColor.rgb *= mix(0.5, 1.0, clamp(floraHealth, 0.0, 1.0));
+            color = mix(color, vegColor, clamp(floraDensity * 2.0, 0.0, 0.8));
+        }
+
+        // === OVERLAY: Fauna on land (subtle dots of activity) ===
+        if (elev > 0.0 && faunaPop > 0.02) {
+            color = mix(color, vec4(0.8, 0.6, 0.2, 1.0), clamp(faunaPop * 3.0, 0.0, 0.15));
+        }
+
+        // === OVERLAY: Soil moisture darkens land ===
+        if (elev > 0.0 && soilMoisture > 0.05) {
+            color.rgb *= mix(1.0, 0.7, clamp(soilMoisture * 2.0, 0.0, 0.3));
+        }
+
+        // === OVERLAY: Ocean waves (white foam streaks) ===
+        if (elev < 0.0) {
+            float foam = clamp(abs(waveH) * 0.3, 0.0, 0.2);
+            color.rgb += foam;
+
+            // Ocean current LIC streaks
+            float pixelSize = 1.0 / (float(u_grid_res) * u_zoom);
+            float lic = computeLIC(uv, oceanSfc.rg, pixelSize);
+            float licStr = clamp(oceanSpeed * 3.0, 0.0, 0.6);
+            color.rgb *= mix(1.0, lic * 1.3 + 0.35, licStr);
+
+            // Pelagic visitors: bright spots in ocean
+            if (pelagicDensity > 0.05) {
+                color = mix(color, vec4(0.4, 0.8, 0.9, 1.0), clamp(pelagicDensity * 0.3, 0.0, 0.15));
+            }
+        }
+
+        // === OVERLAY: Rain (blue tint where humidity is high over land) ===
+        if (humidity > 0.6 && elev > 0.0) {
+            float rainIntensity = (humidity - 0.6) * 2.5;
+            color = mix(color, vec4(0.3, 0.35, 0.5, 1.0), clamp(rainIntensity * 0.3, 0.0, 0.2));
+        }
+
+        // === OVERLAY: Clouds (white, semi-transparent) ===
+        if (cloudDensity > 0.05) {
+            vec4 cloudColor = vec4(0.95, 0.95, 0.97, 1.0);
+            // Clouds cast shadow on terrain below (darken slightly first)
+            color.rgb *= mix(1.0, 0.7, clamp(cloudDensity * 0.5, 0.0, 0.3));
+            // Then add cloud white on top
+            color = mix(color, cloudColor, clamp(cloudDensity * 0.7, 0.0, 0.6));
         }
     } else {
         vec4 layerData = texture(u_layer, uv);
