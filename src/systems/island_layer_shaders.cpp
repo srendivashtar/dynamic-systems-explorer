@@ -1839,10 +1839,29 @@ void main() {
                 float algaeCover = reefData.g;
                 float invertDensity = reefData.b;
 
-                // Sandy seabed as base
-                vec3 seabed = vec3(0.65, 0.6, 0.45); // sand
+)" R"(
+                // Sandy seabed with caustic light patterns
+                vec3 seabed = vec3(0.65, 0.6, 0.45);
                 float sandTexture = licHash(uv * 180.0) * 0.15;
                 seabed *= 0.9 + sandTexture;
+
+                // Caustics: dancing light from wave refraction (visible in shallow sunlit water)
+                if (depth < 12.0 && dayFactor > 0.3) {
+                    float timeF = float(u_tick) * 0.02;
+                    // Two overlapping caustic patterns at different speeds/scales
+                    float c1 = sin(uv.x * 300.0 + timeF * 1.3) * sin(uv.y * 250.0 + timeF * 0.9);
+                    float c2 = sin(uv.x * 180.0 - timeF * 0.7 + 2.0) * sin(uv.y * 220.0 + timeF * 1.1 + 1.5);
+                    float caustic = (c1 + c2) * 0.5 + 0.5; // 0 to 1
+                    caustic = caustic * caustic; // sharpen
+                    float causticStrength = clamp((12.0 - depth) / 12.0, 0.0, 1.0) * dayFactor * 0.3;
+                    seabed += vec3(0.15, 0.18, 0.1) * caustic * causticStrength;
+                }
+
+                // Sand ripples in shallow water
+                if (depth < 5.0) {
+                    float ripple = sin(uv.x * 600.0 + uv.y * 200.0) * 0.5 + 0.5;
+                    seabed *= 0.95 + 0.1 * ripple;
+                }
 
                 // Seagrass beds: green patches on shallow sand
                 if (algaeCover > 0.1 && coralCover < 0.15 && depth > 2.0 && depth < 12.0) {
