@@ -4,6 +4,7 @@
 #include <sstream>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 // ── Channel names per layer (index 0 = composite/default view) ─
 
@@ -75,6 +76,8 @@ IslandSimulator::~IslandSimulator() {
     if (m_terrainTex) glDeleteTextures(1, &m_terrainTex);
     if (m_terrainProgram) glDeleteProgram(m_terrainProgram);
     if (m_compositeProgram) glDeleteProgram(m_compositeProgram);
+    if (m_minmaxProgram) glDeleteProgram(m_minmaxProgram);
+    if (m_minmaxBuf) glDeleteBuffers(1, &m_minmaxBuf);
     if (m_displayTex) glDeleteTextures(1, &m_displayTex);
     for (auto& l : m_layers) {
         if (l.program) glDeleteProgram(l.program);
@@ -285,6 +288,18 @@ void IslandSimulator::compileComposite() {
     m_compositeProgram = compileComputeShader(src, m_lastError);
 }
 
+void IslandSimulator::compileMinMax() {
+    if (m_minmaxProgram) { glDeleteProgram(m_minmaxProgram); m_minmaxProgram = 0; }
+    std::string src = buildIslandShaderPreamble(m_gridRes) + buildMinMaxShaderBody();
+    m_minmaxProgram = compileComputeShader(src, m_lastError);
+
+    if (!m_minmaxBuf) {
+        glGenBuffers(1, &m_minmaxBuf);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_minmaxBuf);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, 2 * sizeof(uint32_t), nullptr, GL_DYNAMIC_DRAW);
+    }
+}
+
 // ── Terrain dispatch ──────────────────────────────────────────
 
 void IslandSimulator::dispatchTerrain() {
@@ -490,14 +505,59 @@ void IslandSimulator::compositeDisplay(int w, int h) {
     glUniform1i(glGetUniformLocation(m_compositeProgram, "u_tick"), m_tick);
     glUniform1i(glGetUniformLocation(m_compositeProgram, "u_channel"), m_displayChannel);
 
-    // Pass normalization range for the selected channel
+    // Auto-normalization: run minmax reduction on the layer texture
+    float normMin = 0.0f, normMax = 1.0f;
     int modeIdx = (int)m_displayMode;
-    if (modeIdx > 0 && modeIdx <= NUM_LAYERS && m_displayChannel > 0) {
-        auto& ch = LAYER_CHANNELS[modeIdx - 1][m_displayChannel];
-        glUniform2f(glGetUniformLocation(m_compositeProgram, "u_norm_range"), ch.normMin, ch.normMax);
-    } else {
-        glUniform2f(glGetUniformLocation(m_compositeProgram, "u_norm_range"), 0.0f, 1.0f);
+    if (modeIdx > 0 && modeIdx <= NUM_LAYERS && m_minmaxProgram && m_minmaxBuf) {
+        GLuint layerTexForMinMax = m_layers[modeIdx - 1].readTex();
+
+        // Reset SSBO to extreme values
+        // min = MAX_UINT (will be atomicMin'd down), max = 0 (will be atomicMax'd up)
+        uint32_t resetData[2] = {0xFFFFFFFFu, 0x00000000u};
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_minmaxBuf);
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 2 * sizeof(uint32_t), resetData);
+
+        // Dispatch minmax reduction
+        glUseProgram(m_minmaxProgram);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_minmaxBuf);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, m_terrainTex);
+        glUniform1i(glGetUniformLocation(m_minmaxProgram, "u_terrain"), 1);
+        glUniform1i(glGetUniformLocation(m_minmaxProgram, "u_grid_res"), m_gridRes);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, layerTexForMinMax);
+        glUniform1i(glGetUniformLocation(m_minmaxProgram, "u_layer"), 2);
+        glUniform1i(glGetUniformLocation(m_minmaxProgram, "u_channel"), m_displayChannel);
+        glUniform1i(glGetUniformLocation(m_minmaxProgram, "u_display_mode"), modeIdx);
+        glDispatchCompute((m_gridRes + 15) / 16, (m_gridRes + 15) / 16, 1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // Read back min/max
+        uint32_t result[2];
+        glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 2 * sizeof(uint32_t), result);
+
+        // Convert ordered uint back to float
+        auto orderedToFloat = [](uint32_t u) -> float {
+            uint32_t mask = ((u >> 31) - 1u) | 0x80000000u;
+            u ^= mask;
+            float f;
+            memcpy(&f, &u, sizeof(float));
+            return f;
+        };
+
+        normMin = orderedToFloat(result[0]);
+        normMax = orderedToFloat(result[1]);
+
+        // Add small margin so edges aren't clipped
+        float range = normMax - normMin;
+        if (range < 1e-6f) { normMin -= 0.5f; normMax += 0.5f; }
+        else { normMin -= range * 0.02f; normMax += range * 0.02f; }
+
+        // Re-bind composite program
+        glUseProgram(m_compositeProgram);
     }
+
+    glUniform2f(glGetUniformLocation(m_compositeProgram, "u_norm_range"), normMin, normMax);
 
     glDispatchCompute((w + 15) / 16, (h + 15) / 16, 1);
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
@@ -528,6 +588,7 @@ void IslandSimulator::dispatchCompute(int w, int h) {
         compileLayer(LayerId::Reef);
         compileLayer(LayerId::Pelagic);
         compileComposite();
+        compileMinMax();
     }
 
     // Regenerate terrain if dirty

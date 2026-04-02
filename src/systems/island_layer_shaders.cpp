@@ -951,6 +951,64 @@ void main() {
 )";
 }
 
+// ── Min/Max reduction shader ─────────────────────────────────
+// Scans the layer texture to find actual min/max of the displayed channel.
+// Writes result to an SSBO so the composite shader can auto-normalize.
+
+std::string buildMinMaxShaderBody() {
+    return R"(
+uniform sampler2D u_layer;
+uniform int u_channel;        // 0=composite(use speed), 1=R, 2=G, 3=B, 4=A
+uniform int u_display_mode;
+
+layout(std430, binding = 0) buffer MinMaxBuf {
+    uint minBits;
+    uint maxBits;
+};
+
+// Atomic float min/max via integer atomics
+// Encode float as uint preserving order for positive floats
+uint floatToOrderedUint(float v) {
+    uint u = floatBitsToUint(v);
+    // If sign bit is set, flip all bits; otherwise flip sign bit only
+    uint mask = uint(-int(u >> 31)) | 0x80000000u;
+    return u ^ mask;
+}
+
+float orderedUintToFloat(uint u) {
+    uint mask = ((u >> 31) - 1u) | 0x80000000u;
+    return uintBitsToFloat(u ^ mask);
+}
+
+float getChannelValue(vec4 data) {
+    if (u_channel == 1) return data.r;
+    if (u_channel == 2) return data.g;
+    if (u_channel == 3) return data.b;
+    if (u_channel == 4) return data.a;
+    // Channel 0 (composite): use speed for velocity layers, channel R otherwise
+    if (u_display_mode >= 1 && u_display_mode <= 6) return length(data.rg);
+    return data.r;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= u_grid_res || px.y >= u_grid_res) return;
+
+    vec2 uv = (vec2(px) + 0.5) / float(u_grid_res);
+    vec4 data = texture(u_layer, uv);
+    float val = getChannelValue(data);
+
+    // Skip zero values (masked cells like land in ocean layers)
+    if (val == 0.0 && u_display_mode >= 1 && u_display_mode <= 3) return;
+    if (val == 0.0 && u_display_mode >= 10) return;
+
+    uint ordered = floatToOrderedUint(val);
+    atomicMin(minBits, ordered);
+    atomicMax(maxBits, ordered);
+}
+)";
+}
+
 // ── Composite display shader ──────────────────────────────────
 // Reads one layer texture + terrain + colormap, writes display texture
 
@@ -965,7 +1023,7 @@ uniform vec2 u_center;
 uniform float u_zoom;
 uniform int u_tick;
 uniform int u_channel;       // 0=composite, 1=R, 2=G, 3=B, 4=A
-uniform vec2 u_norm_range;   // min/max for colormap normalization
+uniform vec2 u_norm_range;   // min/max from reduction pass (auto-normalized)
 
 // ── Hash noise for LIC ────────────────────────────────────────
 float licHash(vec2 p) {
@@ -1086,18 +1144,26 @@ void main() {
         vec4 layerData = texture(u_layer, uv);
         float value;
 
+        // Auto-normalize: use actual data range from reduction pass
+        float raw;
         if (u_channel == 0) {
-            // Composite view: use the default per-layer visualization
-            value = getScalarValue(u_display_mode, layerData);
+            // Composite: use speed for velocity layers, R otherwise
+            if (isVelocityLayer(u_display_mode)) {
+                raw = length(layerData.rg);
+            } else {
+                raw = getScalarValue(u_display_mode, layerData);
+                // For composite mode, still use auto range
+            }
+        } else if (u_channel == 1) { raw = layerData.r; }
+        else if (u_channel == 2) { raw = layerData.g; }
+        else if (u_channel == 3) { raw = layerData.b; }
+        else { raw = layerData.a; }
+
+        float rangeSize = u_norm_range.y - u_norm_range.x;
+        if (rangeSize > 0.0001) {
+            value = clamp((raw - u_norm_range.x) / rangeSize, 0.0, 1.0);
         } else {
-            // Direct channel view: read specific RGBA channel and normalize
-            float raw;
-            if (u_channel == 1) raw = layerData.r;
-            else if (u_channel == 2) raw = layerData.g;
-            else if (u_channel == 3) raw = layerData.b;
-            else raw = layerData.a;
-            // Normalize using the provided range
-            value = clamp((raw - u_norm_range.x) / max(u_norm_range.y - u_norm_range.x, 0.0001), 0.0, 1.0);
+            value = 0.5; // uniform data
         }
 
         color = texture(u_colormap, value);

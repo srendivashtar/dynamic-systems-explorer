@@ -157,7 +157,10 @@ private:
 
     // Display compositing
     GLuint m_compositeProgram = 0;
+    GLuint m_minmaxProgram = 0;   // reduction shader for auto-normalization
+    GLuint m_minmaxBuf = 0;       // SSBO holding float[2] = {min, max}
     void compileComposite();
+    void compileMinMax();
     void compositeDisplay(int w, int h);
 };
 
@@ -168,6 +171,7 @@ std::string buildTerrainShaderBody();
 std::string buildOceanSurfaceShaderBody();
 std::string buildAtmoSurfaceShaderBody();
 std::string buildCompositeShaderBody();
+std::string buildMinMaxShaderBody();
 std::string buildOceanMidShaderBody();
 std::string buildOceanDeepShaderBody();
 std::string buildAtmoMidShaderBody();
