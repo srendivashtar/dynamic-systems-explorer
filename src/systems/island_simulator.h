@@ -158,3 +158,8 @@ std::string buildOceanMidShaderBody();
 std::string buildOceanDeepShaderBody();
 std::string buildAtmoMidShaderBody();
 std::string buildAtmoUpperShaderBody();
+std::string buildSoilShaderBody();
+std::string buildFloraShaderBody();
+std::string buildFaunaShaderBody();
+std::string buildReefShaderBody();
+std::string buildPelagicShaderBody();

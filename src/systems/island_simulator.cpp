@@ -216,7 +216,12 @@ void IslandSimulator::compileLayer(LayerId id) {
         case LayerId::AtmoSurface:  body = buildAtmoSurfaceShaderBody(); break;
         case LayerId::AtmoMid:     body = buildAtmoMidShaderBody(); break;
         case LayerId::AtmoUpper:   body = buildAtmoUpperShaderBody(); break;
-        default: return; // Not implemented yet (Phase 3+)
+        case LayerId::Soil:    body = buildSoilShaderBody(); break;
+        case LayerId::Flora:   body = buildFloraShaderBody(); break;
+        case LayerId::Fauna:   body = buildFaunaShaderBody(); break;
+        case LayerId::Reef:    body = buildReefShaderBody(); break;
+        case LayerId::Pelagic: body = buildPelagicShaderBody(); break;
+        default: return; // All layers implemented
     }
 
     std::string src = buildIslandShaderPreamble(m_gridRes) + body;
@@ -318,6 +323,59 @@ void IslandSimulator::dispatchLayer(SimulationLayer& layer) {
         glActiveTexture(GL_TEXTURE0 + texUnit);
         glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::AtmoMid].readTex());
         glUniform1i(glGetUniformLocation(layer.program, "u_atmo_mid"), texUnit++);
+    } else if (layer.id == LayerId::Soil) {
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, layer.readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_soil_prev"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::AtmoSurface].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_atmo_surface"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::Flora].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_flora"), texUnit++);
+    } else if (layer.id == LayerId::Flora) {
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, layer.readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_flora_prev"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::Soil].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_soil"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::AtmoSurface].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_atmo_surface"), texUnit++);
+    } else if (layer.id == LayerId::Fauna) {
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, layer.readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_fauna_prev"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::Flora].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_flora"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::Soil].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_soil"), texUnit++);
+    } else if (layer.id == LayerId::Reef) {
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, layer.readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_reef_prev"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::OceanSurface].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_ocean_surface"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::OceanMid].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_ocean_mid"), texUnit++);
+    } else if (layer.id == LayerId::Pelagic) {
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, layer.readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_pelagic_prev"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::OceanSurface].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_ocean_surface"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::OceanMid].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_ocean_mid"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::Reef].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_reef"), texUnit++);
     }
 
     glUniform1f(glGetUniformLocation(layer.program, "u_dt"), m_physDt);
@@ -398,6 +456,11 @@ void IslandSimulator::dispatchCompute(int w, int h) {
         compileLayer(LayerId::AtmoSurface);
         compileLayer(LayerId::AtmoMid);
         compileLayer(LayerId::AtmoUpper);
+        compileLayer(LayerId::Soil);
+        compileLayer(LayerId::Flora);
+        compileLayer(LayerId::Fauna);
+        compileLayer(LayerId::Reef);
+        compileLayer(LayerId::Pelagic);
         compileComposite();
     }
 

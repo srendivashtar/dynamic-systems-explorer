@@ -957,6 +957,21 @@ void main() {
         } else if (u_display_mode == 6) {
             // Atmo upper: show pressure deviation from 1013
             value = clamp((layerData.b - 1000.0) / 26.0, 0.0, 1.0);
+        } else if (u_display_mode == 7) {
+            // Soil: show moisture
+            value = clamp(layerData.r, 0.0, 1.0);
+        } else if (u_display_mode == 8) {
+            // Flora: show density
+            value = clamp(layerData.r, 0.0, 1.0);
+        } else if (u_display_mode == 9) {
+            // Fauna: show population
+            value = clamp(layerData.r, 0.0, 1.0);
+        } else if (u_display_mode == 10) {
+            // Reef: show reef health
+            value = clamp(layerData.a, 0.0, 1.0);
+        } else if (u_display_mode == 11) {
+            // Pelagic: show visitor density
+            value = clamp(layerData.r, 0.0, 1.0);
         } else {
             // Default: channel 0 normalized
             value = clamp(layerData.r * 0.5 + 0.5, 0.0, 1.0);
@@ -974,6 +989,836 @@ void main() {
     }
 
     imageStore(outTex, px, color);
+}
+)";
+}
+
+// ── Soil layer shader ────────────────────────────────────────
+
+std::string buildSoilShaderBody() {
+    return R"(
+uniform sampler2D u_soil_prev;      // previous soil state
+uniform sampler2D u_atmo_surface;   // atmosphere surface (humidity = rain)
+uniform sampler2D u_flora;          // flora layer (density, type, canopy, health)
+uniform float u_dt;
+uniform int u_tick;
+
+const float RAIN_INPUT_RATE    = 0.002;   // moisture gain per unit humidity
+const float EVAPOTRANSP_BASE   = 0.0003;  // base evaporation rate
+const float EVAPOTRANSP_FLORA  = 0.001;   // additional evapotranspiration from flora
+const float DECOMPOSITION_RATE = 0.0001;  // nutrient gain from decomposition
+const float FLORA_UPTAKE_RATE  = 0.0005;  // nutrient removal by flora
+const float LEACH_BASE         = 0.001;   // nutrient leaching rate when no vegetation
+const float EROSION_COEFF      = 0.0003;  // base erosion coefficient
+const float ROOT_FACTOR        = 3.0;     // flora root erosion resistance multiplier
+const float SEDIMENT_TRANSPORT = 0.4;     // fraction of sediment moved downslope per tick
+const float ADVECT_SPEED       = 0.5;     // moisture downslope advection strength
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= u_grid_res || px.y >= u_grid_res) return;
+
+    vec2 uv = (vec2(px) + 0.5) / float(u_grid_res);
+    float elev = elevation(px);
+
+    // Only active on land cells
+    if (elev < 0.0) {
+        imageStore(outTex, px, vec4(0.0));
+        return;
+    }
+
+    float dx = cellSize();
+    vec2 texel = vec2(1.0 / float(u_grid_res));
+
+    // Read previous soil state: moisture, nutrients, erosion_depth, sediment
+    vec4 prev = texture(u_soil_prev, uv);
+    float moisture  = prev.r;
+    float nutrients = prev.g;
+    float erosion   = prev.b;
+    float sediment  = prev.a;
+
+    // Initialize on first tick
+    if (u_tick == 0) {
+        moisture  = 0.3;
+        nutrients = 0.2;
+        erosion   = 0.0;
+        sediment  = 0.0;
+    }
+
+    // Read atmosphere surface: humidity (channel b) acts as rain proxy
+    vec4 atmo = texture(u_atmo_surface, uv);
+    float humidity = atmo.b;
+
+    // Read flora (may be zero if not yet active)
+    vec4 floraData = texture(u_flora, uv);
+    float floraDensity = max(floraData.r, 0.0); // density channel, gracefully handle zero
+
+    // ── Moisture ──
+
+    // Input from rain: proportional to atmospheric humidity above terrain
+    float rain = RAIN_INPUT_RATE * max(humidity - 0.5, 0.0) * u_dt;
+    moisture += rain;
+
+    // Evapotranspiration: base evaporation + flora contribution
+    float evapotransp = (EVAPOTRANSP_BASE + EVAPOTRANSP_FLORA * floraDensity) * u_dt;
+    moisture -= evapotransp;
+
+    // Downslope advection using upwind scheme on terrain gradient
+    // Velocity field: v = -k * grad(elevation) (water flows downhill)
+    float eL = elevation(px + ivec2(-1, 0));
+    float eR = elevation(px + ivec2( 1, 0));
+    float eD = elevation(px + ivec2( 0,-1));
+    float eU = elevation(px + ivec2( 0, 1));
+
+    float gradX = (eR - eL) / (2.0 * dx);
+    float gradY = (eU - eD) / (2.0 * dx);
+
+    // Flow velocity (negative gradient = downhill direction)
+    float flowU = -ADVECT_SPEED * gradX;
+    float flowV = -ADVECT_SPEED * gradY;
+
+    // Upwind advection: pick donor cell based on flow direction
+    float moistL = texture(u_soil_prev, uv - vec2(texel.x, 0)).r;
+    float moistR = texture(u_soil_prev, uv + vec2(texel.x, 0)).r;
+    float moistD = texture(u_soil_prev, uv - vec2(0, texel.y)).r;
+    float moistU = texture(u_soil_prev, uv + vec2(0, texel.y)).r;
+
+    // Mask non-land neighbors: use current cell value if neighbor is ocean
+    if (eL < 0.0) moistL = moisture;
+    if (eR < 0.0) moistR = moisture;
+    if (eD < 0.0) moistD = moisture;
+    if (eU < 0.0) moistU = moisture;
+
+    // Upwind flux in x: if flowU > 0, donor is left; if flowU < 0, donor is right
+    float fluxX = (flowU > 0.0)
+        ? flowU * (moistL - moisture) / dx
+        : flowU * (moisture - moistR) / dx;
+
+    // Upwind flux in y: if flowV > 0, donor is below; if flowV < 0, donor is above
+    float fluxY = (flowV > 0.0)
+        ? flowV * (moistD - moisture) / dx
+        : flowV * (moisture - moistU) / dx;
+
+    moisture += (fluxX + fluxY) * u_dt;
+
+    // ── Nutrients ──
+
+    // Decomposition slowly adds nutrients
+    float decomp = DECOMPOSITION_RATE * u_dt;
+    nutrients += decomp;
+
+    // Flora uptake removes nutrients
+    nutrients -= FLORA_UPTAKE_RATE * floraDensity * u_dt;
+
+    // Tropical model: leaching is HIGH when flora density is low
+    // Without vegetation, nutrients crash quickly
+    float leachRate = LEACH_BASE * (1.0 - floraDensity) * (1.0 - floraDensity);
+    nutrients -= leachRate * nutrients * u_dt;
+
+    // ── Erosion ──
+
+    // Erosion proportional to slope * rainfall * inverse root resistance
+    float slopeVal = slope(px);
+    float rootResistance = 1.0 / (1.0 + ROOT_FACTOR * floraDensity);
+    float newErosion = EROSION_COEFF * slopeVal * rain * rootResistance * u_dt;
+    erosion += newErosion;
+
+    // ── Sediment ──
+
+    // Accumulate from erosion
+    sediment += newErosion;
+
+    // Transport downslope: read neighbor sediment with upwind scheme
+    float sedL = texture(u_soil_prev, uv - vec2(texel.x, 0)).a;
+    float sedR = texture(u_soil_prev, uv + vec2(texel.x, 0)).a;
+    float sedD = texture(u_soil_prev, uv - vec2(0, texel.y)).a;
+    float sedU = texture(u_soil_prev, uv + vec2(0, texel.y)).a;
+
+    if (eL < 0.0) sedL = 0.0;
+    if (eR < 0.0) sedR = 0.0;
+    if (eD < 0.0) sedD = 0.0;
+    if (eU < 0.0) sedU = 0.0;
+
+    float sedFluxX = (flowU > 0.0)
+        ? flowU * (sedL - sediment) / dx
+        : flowU * (sediment - sedR) / dx;
+    float sedFluxY = (flowV > 0.0)
+        ? flowV * (sedD - sediment) / dx
+        : flowV * (sediment - sedU) / dx;
+
+    sediment += SEDIMENT_TRANSPORT * (sedFluxX + sedFluxY) * u_dt;
+
+    // Clamp all channels
+    moisture  = clamp(moisture,  0.0, 1.0);
+    nutrients = clamp(nutrients, 0.0, 1.0);
+    erosion   = clamp(erosion,   0.0, 10.0);
+    sediment  = clamp(sediment,  0.0, 1.0);
+
+    imageStore(outTex, px, vec4(moisture, nutrients, erosion, sediment));
+}
+)";
+}
+
+// ── Flora layer shader ───────────────────────────────────────
+
+std::string buildFloraShaderBody() {
+    return R"(
+uniform sampler2D u_flora_prev;    // previous flora state
+uniform sampler2D u_soil;          // soil layer (moisture, nutrients)
+uniform sampler2D u_atmo_surface;  // atmosphere surface (wind, humidity)
+uniform float u_dt;
+uniform int u_tick;
+
+// Vegetation type encoding
+const float TYPE_STRAND       = 0.0;
+const float TYPE_MANGROVE     = 1.0;
+const float TYPE_WETLAND      = 2.0;
+const float TYPE_RAINFOREST   = 3.0;
+const float TYPE_CLOUD_FOREST = 4.0;
+const float TYPE_SCRUB        = 5.0;
+
+const float MAX_GROWTH_RATE  = 0.003;  // base logistic growth rate
+const float DROUGHT_DAMAGE   = 0.002;  // health loss per tick from low moisture
+const float WIND_DAMAGE      = 0.001;  // health loss from extreme wind
+const float FLOOD_DAMAGE     = 0.001;  // health loss from excessive moisture
+const float HEALTH_REGEN     = 0.001;  // base health recovery
+const float MORTALITY_THRESHOLD = 0.1; // health below which density declines
+
+// Simple hash for sunlight noise (prefixed to avoid redefinition)
+float floraHash(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= u_grid_res || px.y >= u_grid_res) return;
+
+    vec2 uv = (vec2(px) + 0.5) / float(u_grid_res);
+    float elev = elevation(px);
+
+    // Only active on land cells
+    if (elev < 0.0) {
+        imageStore(outTex, px, vec4(0.0));
+        return;
+    }
+
+    // Read previous flora state: density, type, canopy_height, health
+    vec4 prev = texture(u_flora_prev, uv);
+    float density      = prev.r;
+    float vegType      = prev.g;
+    float canopyHeight = prev.b;
+    float health       = prev.a;
+
+    // Initialize on first tick
+    if (u_tick == 0) {
+        density      = 0.1;
+        vegType      = TYPE_SCRUB;
+        canopyHeight = 0.5;
+        health       = 0.8;
+    }
+
+    // Read soil: moisture (r), nutrients (g)
+    vec4 soilData = texture(u_soil, uv);
+    float soilMoisture  = soilData.r;
+    float soilNutrients = soilData.g;
+
+    // Read atmosphere: wind (rg), humidity (b)
+    vec4 atmo = texture(u_atmo_surface, uv);
+    float windSpeed = length(atmo.rg);
+    float humidity  = atmo.b;
+
+    // ── Sunlight approximation ──
+    // Elevation bonus: higher = more sun (above cloud layer)
+    // South-facing slope bonus (tropics): approximate from terrain gradient
+    float slopeVal = slope(px);
+
+    // Terrain gradient for aspect (south = +y in our convention)
+    vec2 texel = vec2(1.0 / float(u_grid_res));
+    float eD = elevation(px + ivec2(0, -1));
+    float eU = elevation(px + ivec2(0,  1));
+    float gradY = (eU - eD) / (2.0 * cellSize());
+    // Positive gradY = slope faces south (more sun in tropics)
+    float aspectSun = clamp(0.7 + 0.3 * gradY * 5.0, 0.3, 1.0);
+
+    float elevSun = clamp(1.0 - elev / 2000.0 * 0.3, 0.5, 1.0); // slight reduction at very high elev
+    float sunlight = aspectSun * elevSun;
+
+    // Small noise variation for spatial heterogeneity
+    sunlight *= 0.9 + 0.2 * floraHash(uv * 50.0);
+
+    // ── Growth rate ──
+    float growthRate = MAX_GROWTH_RATE * soilMoisture * soilNutrients * sunlight;
+
+    // ── Determine vegetation type by strongest growth condition ──
+    float scores[6];
+
+    // Strand: coastal < 10m elevation, salt-tolerant
+    float coastDist = distToCoast(px);
+    scores[0] = (elev < 10.0 && coastDist < 0.05) ? 0.6 + 0.4 * (1.0 - elev / 10.0) : 0.0;
+
+    // Mangrove: coastal, wet, brackish interface
+    scores[1] = (elev < 5.0 && coastDist < 0.03 && soilMoisture > 0.6) ? 0.8 : 0.0;
+
+    // Wetland: low inland, high moisture
+    scores[2] = (elev < 100.0 && elev >= 0.0 && soilMoisture > 0.7) ? 0.5 + 0.5 * soilMoisture : 0.0;
+
+    // Rainforest: mid-elevation, wet
+    scores[3] = (elev >= 10.0 && elev < 800.0 && soilMoisture > 0.4 && soilNutrients > 0.2)
+        ? 0.5 + 0.3 * soilMoisture + 0.2 * soilNutrients : 0.0;
+
+    // Cloud forest: above ~800m
+    scores[4] = (elev >= 800.0 && soilMoisture > 0.3)
+        ? 0.5 + 0.3 * min(humidity, 1.0) + 0.2 * (1.0 - clamp((elev - 800.0) / 1200.0, 0.0, 1.0)) : 0.0;
+
+    // Scrub: high/dry/low nutrients (fallback)
+    scores[5] = 0.3 + 0.3 * (1.0 - soilMoisture) + 0.2 * (1.0 - soilNutrients);
+
+    // Find type with highest score
+    float bestScore = scores[0];
+    float bestType = 0.0;
+    for (int i = 1; i < 6; i++) {
+        if (scores[i] > bestScore) {
+            bestScore = scores[i];
+            bestType = float(i);
+        }
+    }
+
+    // Smoothly transition type (avoid abrupt flipping)
+    vegType = mix(vegType, bestType, 0.05);
+
+    // ── Logistic growth ──
+    growthRate *= (1.0 - density);  // logistic cap
+    density += growthRate * u_dt;
+
+    // Competition: density capped at 1.0
+    density = min(density, 1.0);
+
+    // ── Canopy height ──
+    // Canopy grows with density, type determines max height
+    float maxCanopy = 1.0;
+    float roundedType = floor(vegType + 0.5);
+    if (roundedType == TYPE_STRAND)            maxCanopy = 0.2;
+    else if (roundedType == TYPE_MANGROVE)     maxCanopy = 0.4;
+    else if (roundedType == TYPE_WETLAND)      maxCanopy = 0.3;
+    else if (roundedType == TYPE_RAINFOREST)   maxCanopy = 1.0;
+    else if (roundedType == TYPE_CLOUD_FOREST) maxCanopy = 0.8;
+    else if (roundedType == TYPE_SCRUB)        maxCanopy = 0.15;
+
+    float targetCanopy = density * maxCanopy;
+    canopyHeight = mix(canopyHeight, targetCanopy, 0.02);
+
+    // ── Health ──
+    // Regeneration
+    health += HEALTH_REGEN * u_dt;
+
+    // Drought damage: low soil moisture
+    if (soilMoisture < 0.2) {
+        health -= DROUGHT_DAMAGE * (0.2 - soilMoisture) / 0.2 * u_dt;
+    }
+
+    // Wind damage: high wind
+    if (windSpeed > 10.0) {
+        health -= WIND_DAMAGE * (windSpeed - 10.0) / 10.0 * u_dt;
+    }
+
+    // Flooding damage: excessive moisture
+    if (soilMoisture > 0.95) {
+        health -= FLOOD_DAMAGE * u_dt;
+    }
+
+    health = clamp(health, 0.0, 1.0);
+
+    // Mortality: if health very low, density declines
+    if (health < MORTALITY_THRESHOLD) {
+        density -= 0.005 * (MORTALITY_THRESHOLD - health) / MORTALITY_THRESHOLD * u_dt;
+    }
+
+    density = clamp(density, 0.0, 1.0);
+    canopyHeight = clamp(canopyHeight, 0.0, 1.0);
+
+    imageStore(outTex, px, vec4(density, vegType, canopyHeight, health));
+}
+)";
+}
+
+// ── Fauna layer shader ───────────────────────────────────────
+
+std::string buildFaunaShaderBody() {
+    return R"(
+uniform sampler2D u_fauna_prev;  // previous fauna state
+uniform sampler2D u_flora;       // flora layer (density)
+uniform sampler2D u_soil;        // soil layer (moisture)
+uniform float u_dt;
+uniform int u_tick;
+
+const float HERB_GROWTH_RATE   = 0.002;   // herbivore reproduction rate
+const float PRED_GROWTH_RATE   = 0.001;   // predator reproduction rate
+const float HERB_DEATH_RATE    = 0.001;   // herbivore natural death rate
+const float PRED_DEATH_RATE    = 0.002;   // predator starvation rate
+const float PREDATION_A        = 0.005;   // predation efficiency
+const float PREDATION_B        = 0.5;     // predator handling time coefficient
+const float MIGRATION_STRENGTH = 0.3;     // migration bias strength
+const float STRESS_RECOVERY    = 0.0005;  // stress recovery per tick
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= u_grid_res || px.y >= u_grid_res) return;
+
+    vec2 uv = (vec2(px) + 0.5) / float(u_grid_res);
+    float elev = elevation(px);
+
+    // Only active on land cells
+    if (elev < 0.0) {
+        imageStore(outTex, px, vec4(0.0));
+        return;
+    }
+
+    vec2 texel = vec2(1.0 / float(u_grid_res));
+
+    // Read previous fauna state: population, species_mix, migration_direction, stress
+    vec4 prev = texture(u_fauna_prev, uv);
+    float population = prev.r;
+    float speciesMix = prev.g;  // 0=herbivore, 0.5=balanced, 1=predator
+    float migDir     = prev.b;  // encoded as angle / (2*PI)
+    float stress     = prev.a;
+
+    // Initialize on first tick
+    if (u_tick == 0) {
+        population = 0.05;
+        speciesMix = 0.3; // herbivore-dominated start
+        migDir     = 0.0;
+        stress     = 0.0;
+    }
+
+    // Read flora density (channel r)
+    vec4 floraData = texture(u_flora, uv);
+    float floraDensity = max(floraData.r, 0.0);
+
+    // Read soil moisture (channel r)
+    vec4 soilData = texture(u_soil, uv);
+    float soilMoisture = soilData.r;
+
+    // ── Decompose population into herbivore and predator fractions ──
+    float herbFrac = 1.0 - speciesMix;
+    float predFrac = speciesMix;
+    float herbPop = population * herbFrac;
+    float predPop = population * predFrac;
+
+    // ── Herbivore carrying capacity proportional to flora density ──
+    float herbCapacity = floraDensity;
+
+    // ── Predator-prey: ratio-dependent functional response ──
+    // predation = a * prey / (prey + b * predator)
+    float predation = 0.0;
+    if (herbPop + PREDATION_B * predPop > 0.001) {
+        predation = PREDATION_A * herbPop / (herbPop + PREDATION_B * predPop);
+    }
+
+    // Herbivore dynamics: logistic growth - predation
+    float herbGrowth = HERB_GROWTH_RATE * herbPop * (1.0 - herbPop / max(herbCapacity, 0.01));
+    float herbLoss   = predation * predPop;
+    herbPop += (herbGrowth - herbLoss - HERB_DEATH_RATE * herbPop) * u_dt;
+
+    // Predator dynamics: gains from predation - starvation
+    float predGrowth = PRED_GROWTH_RATE * predation * predPop;
+    predPop += (predGrowth - PRED_DEATH_RATE * predPop) * u_dt;
+
+    // Clamp
+    herbPop = clamp(herbPop, 0.0, 1.0);
+    predPop = clamp(predPop, 0.0, 1.0);
+
+    // Recombine
+    population = herbPop + predPop;
+    population = clamp(population, 0.0, 1.0);
+    speciesMix = (population > 0.001) ? predPop / population : 0.3;
+
+    // ── Migration: bias toward higher flora density (food gradient) ──
+    float fL = texture(u_flora, uv - vec2(texel.x, 0)).r;
+    float fR = texture(u_flora, uv + vec2(texel.x, 0)).r;
+    float fD = texture(u_flora, uv - vec2(0, texel.y)).r;
+    float fU = texture(u_flora, uv + vec2(0, texel.y)).r;
+
+    // Mask non-land neighbors
+    float eL = elevation(px + ivec2(-1, 0));
+    float eR = elevation(px + ivec2( 1, 0));
+    float eD = elevation(px + ivec2( 0,-1));
+    float eU = elevation(px + ivec2( 0, 1));
+    if (eL < 0.0) fL = 0.0;
+    if (eR < 0.0) fR = 0.0;
+    if (eD < 0.0) fD = 0.0;
+    if (eU < 0.0) fU = 0.0;
+
+    float foodGradX = fR - fL;
+    float foodGradY = fU - fD;
+    float gradLen = length(vec2(foodGradX, foodGradY));
+
+    if (gradLen > 0.001) {
+        // Migration direction as normalized angle / (2*PI)
+        float angle = atan(foodGradY, foodGradX);
+        migDir = mix(migDir, angle / 6.2831853 + 0.5, MIGRATION_STRENGTH);
+    }
+
+    // Apply small migration effect: population moves toward higher food
+    if (gradLen > 0.001) {
+        // Donor-cell advection along food gradient
+        vec2 migVec = normalize(vec2(foodGradX, foodGradY)) * MIGRATION_STRENGTH;
+        float donorPop = (migVec.x > 0.0)
+            ? texture(u_fauna_prev, uv - vec2(texel.x, 0)).r
+            : texture(u_fauna_prev, uv + vec2(texel.x, 0)).r;
+        float donorPopY = (migVec.y > 0.0)
+            ? texture(u_fauna_prev, uv - vec2(0, texel.y)).r
+            : texture(u_fauna_prev, uv + vec2(0, texel.y)).r;
+
+        float migFlux = 0.01 * (donorPop + donorPopY - 2.0 * population) * u_dt;
+        population += migFlux;
+    }
+
+    population = clamp(population, 0.0, 1.0);
+
+    // ── Stress ──
+    // Low flora -> habitat stress
+    float habitatStress = max(0.3 - floraDensity, 0.0) / 0.3;
+    // Overpopulation stress
+    float overPopStress = max(population - 0.8, 0.0) / 0.2;
+    // Extreme conditions: very dry
+    float envStress = max(0.15 - soilMoisture, 0.0) / 0.15;
+
+    float stressInput = (habitatStress + overPopStress + envStress) * 0.002;
+    stress += stressInput * u_dt;
+    // Recovery
+    stress -= STRESS_RECOVERY * u_dt;
+    stress = clamp(stress, 0.0, 1.0);
+
+    imageStore(outTex, px, vec4(population, speciesMix, migDir, stress));
+}
+)";
+}
+
+// ── Reef / Benthic ecosystem shader ──────────────────────────
+
+std::string buildReefShaderBody() {
+    return R"(
+uniform sampler2D u_reef_prev;       // previous reef state
+uniform sampler2D u_ocean_surface;   // SST (channel a), wave_height (channel b)
+uniform sampler2D u_ocean_mid;       // mid-depth temperature (channel b)
+uniform float u_dt;
+uniform int u_tick;
+
+const float CORAL_GROWTH_MAX   = 0.003;   // max coral growth per tick
+const float BLEACH_STRESS_RATE = 0.005;    // stress accumulation rate when SST > 29
+const float BLEACH_RECOVERY    = 0.002;    // stress recovery rate when SST <= 29
+const float RECOVERY_RATE      = 0.005;    // post-bleaching coral regrowth
+const float ALGAE_GROWTH_RATE  = 0.004;    // algae growth when coral is low
+const float ALGAE_GRAZING      = 0.006;    // algae grazed by invertebrates
+const float INVERT_GROWTH_RATE = 0.003;    // invertebrate growth from coral health
+const float INVERT_DECAY_RATE  = 0.002;    // invertebrate natural decline
+const float LIGHT_ATTENUATION  = 0.06;     // k for exp(-k*depth)
+const float SEDIMENT_PENALTY   = 0.5;      // coral suppression from coastal turbidity
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= u_grid_res || px.y >= u_grid_res) return;
+
+    vec2 uv = (vec2(px) + 0.5) / float(u_grid_res);
+    float elev = elevation(px);
+
+    // Only active in shallow ocean cells: depth 0-30m (elevation -30 to 0)
+    float depth = -elev;
+    if (elev >= 0.0 || depth > 30.0) {
+        imageStore(outTex, px, vec4(0.0));
+        return;
+    }
+
+    // Read previous reef state: coral_cover, algae_cover, invertebrate_density, reef_health
+    vec4 prev = texture(u_reef_prev, uv);
+    float coral   = prev.r;
+    float algae   = prev.g;
+    float inverts = prev.b;
+    float rHealth = prev.a;
+
+    // Initialize on first tick
+    if (u_tick == 0) {
+        coral   = 0.3;
+        algae   = 0.1;
+        inverts = 0.2;
+        rHealth = 0.5;
+    }
+
+    // Read ocean surface: velocity.xy, wave_height (b), SST (a)
+    vec4 oceanSurf = texture(u_ocean_surface, uv);
+    float sst        = oceanSurf.a;
+    float waveHeight = abs(oceanSurf.b);
+
+    // Read ocean mid: temperature (channel b)
+    vec4 oceanMid = texture(u_ocean_mid, uv);
+    float midTemp = oceanMid.b;
+
+    // ── Light attenuation with depth ──
+    float lightFactor = exp(-LIGHT_ATTENUATION * depth);
+
+    // ── Sedimentation penalty near coast ──
+    float coastDist = distToCoast(px);
+    float sedPenalty = 1.0;
+    if (coastDist < 0.1) {
+        sedPenalty = 1.0 - SEDIMENT_PENALTY * (1.0 - coastDist / 0.1);
+    }
+
+    // ── Coral growth ──
+    // Temperature-dependent growth: peaks at 25-29C, zero below 18C
+    float tempGrowth = 0.0;
+    if (sst >= 18.0 && sst <= 29.0) {
+        // Ramp up from 18 to 25, plateau 25-29
+        if (sst < 25.0) {
+            tempGrowth = (sst - 18.0) / 7.0;
+        } else {
+            tempGrowth = 1.0;
+        }
+    }
+
+    float coralGrowth = CORAL_GROWTH_MAX * tempGrowth * lightFactor * sedPenalty;
+
+    // ── Cumulative bleaching model ──
+    // Track thermal stress via reef_health reduction rate
+    // When SST > 29C, stress accumulates and damages coral
+    // When SST <= 29C, stress slowly recovers
+    float thermalStress = 0.0;
+    if (sst > 29.0) {
+        // Degree-heating-weeks analog: stress proportional to excess temperature
+        float excess = sst - 29.0;
+        thermalStress = BLEACH_STRESS_RATE * excess;
+        // Bleaching: coral cover declines proportional to accumulated stress
+        // Use reef_health as a stress memory — low health means ongoing stress
+        float bleachSeverity = thermalStress * (1.0 + 2.0 * (1.0 - rHealth));
+        coral -= bleachSeverity * u_dt;
+        // Also zero growth during bleaching
+        coralGrowth = 0.0;
+    } else {
+        // Recovery: reef health gradually returns when stress absent
+        rHealth += BLEACH_RECOVERY * u_dt;
+    }
+
+    // Apply coral growth (suppressed post-bleaching if health is still low)
+    float recoverySuppress = clamp(rHealth * 2.0, 0.0, 1.0);
+    // Post-bleaching regrowth at slower rate
+    float effectiveGrowth = (rHealth < 0.5)
+        ? RECOVERY_RATE * recoverySuppress
+        : coralGrowth;
+    coral += effectiveGrowth * u_dt;
+
+    // ── Algae dynamics ──
+    // Algae grows when coral is low and invertebrate grazing is low
+    float algaeSpace = max(1.0 - coral, 0.0);
+    float grazing = ALGAE_GRAZING * inverts;
+    algae += (ALGAE_GROWTH_RATE * algaeSpace - grazing) * u_dt;
+
+    // ── Invertebrate dynamics ──
+    // Sustained by coral health + moderate wave energy
+    float waveBonus = smoothstep(0.0, 0.5, waveHeight) * smoothstep(2.0, 0.5, waveHeight);
+    float invertGrowth = INVERT_GROWTH_RATE * rHealth * (0.5 + 0.5 * waveBonus);
+    inverts += (invertGrowth - INVERT_DECAY_RATE * inverts) * u_dt;
+
+    // ── Reef health ──
+    // Composite: 0.5*coral + 0.3*invertebrates - 0.3*algae
+    // Also incorporate thermal stress memory
+    float compositeHealth = 0.5 * coral + 0.3 * inverts - 0.3 * algae;
+    // Blend with previous health for smooth transitions + stress memory
+    rHealth = mix(rHealth, compositeHealth, 0.1);
+
+    // If thermal stress is active, further reduce health
+    if (thermalStress > 0.0) {
+        rHealth -= thermalStress * 0.5 * u_dt;
+    }
+
+    // Clamp all channels
+    coral   = clamp(coral,   0.0, 1.0);
+    algae   = clamp(algae,   0.0, 1.0);
+    inverts = clamp(inverts, 0.0, 1.0);
+    rHealth = clamp(rHealth, 0.0, 1.0);
+
+    imageStore(outTex, px, vec4(coral, algae, inverts, rHealth));
+}
+)";
+}
+
+// ── Pelagic marine life shader ───────────────────────────────
+
+std::string buildPelagicShaderBody() {
+    return R"(
+uniform sampler2D u_pelagic_prev;    // previous pelagic state
+uniform sampler2D u_ocean_surface;   // SST (a), wave_height (b)
+uniform sampler2D u_ocean_mid;       // mid-depth temperature (b)
+uniform sampler2D u_reef;            // reef health (a), coral (r)
+uniform float u_dt;
+uniform int u_tick;
+
+// Functional groups encoded in species_group (0-3)
+const float GROUP_REEF_FEEDERS   = 0.0; // reef sharks, turtles
+const float GROUP_SEAGRASS       = 1.0; // green turtles, dugong
+const float GROUP_PELAGIC_PRED   = 2.0; // sharks, tuna
+const float GROUP_BREED_MIGRANT  = 3.0; // humpback whales
+
+const float MIGRATION_SPEED     = 0.2;
+const float FEEDING_DECAY       = 0.002;
+const float BASE_DENSITY_GROWTH = 0.001;
+const float DENSITY_DECAY       = 0.0005;
+
+// Hash for spatial variation (prefixed to avoid redefinition)
+float pelagicHash(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= u_grid_res || px.y >= u_grid_res) return;
+
+    vec2 uv = (vec2(px) + 0.5) / float(u_grid_res);
+    float elev = elevation(px);
+
+    // Only active in ocean cells
+    if (elev >= 0.0) {
+        imageStore(outTex, px, vec4(0.0));
+        return;
+    }
+
+    float depth = -elev;
+    vec2 texel = vec2(1.0 / float(u_grid_res));
+
+    // Read previous state: visitor_density, species_group, migration_direction, feeding_activity
+    vec4 prev = texture(u_pelagic_prev, uv);
+    float density    = prev.r;
+    float specGroup  = prev.g;
+    float migDir     = prev.b;
+    float feeding    = prev.a;
+
+    // Initialize on first tick
+    if (u_tick == 0) {
+        density   = 0.02;
+        specGroup = GROUP_PELAGIC_PRED;
+        migDir    = 0.0;
+        feeding   = 0.1;
+    }
+
+    // Read ocean surface: SST (channel a), wave_height (channel b)
+    vec4 oceanSurf = texture(u_ocean_surface, uv);
+    float sst = oceanSurf.a;
+    float waveH = abs(oceanSurf.b);
+
+    // Read reef: coral_cover (r), reef_health (a)
+    vec4 reefData = texture(u_reef, uv);
+    float reefHealth = reefData.a;
+    float coralCover = reefData.r;
+
+    // ── Seasonal modulation ──
+    // One seasonal cycle per 5000 ticks, each group has different phase
+    float tickF = float(u_tick);
+    float season0 = sin(tickF * 6.2831853 / 5000.0);           // reef feeders
+    float season1 = sin(tickF * 6.2831853 / 5000.0 + 1.57);   // seagrass (+PI/2)
+    float season2 = sin(tickF * 6.2831853 / 5000.0 + 3.14);   // pelagic pred (+PI)
+    float season3 = sin(tickF * 6.2831853 / 5000.0 + 4.71);   // breed migrants (+3PI/2)
+
+    // ── Compute attraction for each group ──
+
+    // Group 0: Reef feeders — attracted to healthy reef, shallow to moderate depth
+    float attr0 = reefHealth * 0.6
+        + coralCover * 0.3
+        + smoothstep(50.0, 5.0, depth) * 0.3  // prefer shallow
+        - smoothstep(25.0, 35.0, sst) * 0.2   // avoid extreme SST
+        + 0.2 * (0.5 + 0.5 * season0);        // seasonal modulation
+    // Optimal SST: 24-30
+    attr0 *= smoothstep(18.0, 24.0, sst) * smoothstep(33.0, 30.0, sst);
+
+    // Group 1: Seagrass grazers — shallow sandy substrate near reef
+    float attr1 = smoothstep(20.0, 3.0, depth) * 0.5
+        + reefHealth * 0.2
+        + 0.2 * (0.5 + 0.5 * season1);
+    // Optimal SST: 22-30
+    attr1 *= smoothstep(18.0, 22.0, sst) * smoothstep(33.0, 30.0, sst);
+
+    // Group 2: Pelagic predators — SST fronts, open water, reef edges
+    float sstGrad = abs(
+        texture(u_ocean_surface, uv + vec2(texel.x, 0)).a -
+        texture(u_ocean_surface, uv - vec2(texel.x, 0)).a
+    ) + abs(
+        texture(u_ocean_surface, uv + vec2(0, texel.y)).a -
+        texture(u_ocean_surface, uv - vec2(0, texel.y)).a
+    );
+    float attr2 = sstGrad * 2.0            // attracted to SST fronts
+        + smoothstep(10.0, 100.0, depth) * 0.3  // prefer deeper water
+        + 0.15 * reefHealth                      // visit reef edges
+        + 0.2 * (0.5 + 0.5 * season2);
+    // Optimal SST: 20-28
+    attr2 *= smoothstep(15.0, 20.0, sst) * smoothstep(32.0, 28.0, sst);
+
+    // Group 3: Breeding migrants — warm sheltered shallows, not feeding
+    float coastDist = distToCoast(px);
+    float shelter = smoothstep(0.2, 0.05, coastDist); // near coast = sheltered
+    float attr3 = shelter * 0.4
+        + smoothstep(50.0, 10.0, depth) * 0.3
+        + 0.3 * (0.5 + 0.5 * season3);  // strongly seasonal
+    // Optimal SST: 22-28
+    attr3 *= smoothstep(18.0, 22.0, sst) * smoothstep(30.0, 28.0, sst);
+
+    // ── Determine dominant species group ──
+    float bestAttr = attr0;
+    float bestGroup = GROUP_REEF_FEEDERS;
+    if (attr1 > bestAttr) { bestAttr = attr1; bestGroup = GROUP_SEAGRASS; }
+    if (attr2 > bestAttr) { bestAttr = attr2; bestGroup = GROUP_PELAGIC_PRED; }
+    if (attr3 > bestAttr) { bestAttr = attr3; bestGroup = GROUP_BREED_MIGRANT; }
+
+    // Smooth transition
+    specGroup = mix(specGroup, bestGroup, 0.05);
+
+    // ── Visitor density dynamics ──
+    // Growth proportional to attraction, decay over time
+    density += BASE_DENSITY_GROWTH * bestAttr * u_dt;
+    density -= DENSITY_DECAY * density * u_dt;
+    density = clamp(density, 0.0, 1.0);
+
+    // ── Migration direction: bias toward higher attraction ──
+    // Sample attraction in 4 cardinal directions, compute gradient
+    // Use dominant group's attraction function for simplicity (use SST gradient + reef)
+    float attrL = texture(u_reef, uv - vec2(texel.x, 0)).a
+                + texture(u_ocean_surface, uv - vec2(texel.x, 0)).a * 0.02;
+    float attrR = texture(u_reef, uv + vec2(texel.x, 0)).a
+                + texture(u_ocean_surface, uv + vec2(texel.x, 0)).a * 0.02;
+    float attrD = texture(u_reef, uv - vec2(0, texel.y)).a
+                + texture(u_ocean_surface, uv - vec2(0, texel.y)).a * 0.02;
+    float attrU = texture(u_reef, uv + vec2(0, texel.y)).a
+                + texture(u_ocean_surface, uv + vec2(0, texel.y)).a * 0.02;
+
+    float attrGradX = attrR - attrL;
+    float attrGradY = attrU - attrD;
+    float aGradLen = length(vec2(attrGradX, attrGradY));
+
+    if (aGradLen > 0.001) {
+        float angle = atan(attrGradY, attrGradX);
+        migDir = mix(migDir, angle / 6.2831853 + 0.5, MIGRATION_SPEED);
+    }
+
+    // ── Feeding activity ──
+    // Reef feeders and seagrass grazers feed near reef; pelagic predators at fronts
+    // Breeding migrants do not feed (fasting in tropical waters)
+    float roundedGroup = floor(specGroup + 0.5);
+    float feedingInput = 0.0;
+    if (roundedGroup == GROUP_REEF_FEEDERS) {
+        feedingInput = 0.003 * reefHealth * coralCover;
+    } else if (roundedGroup == GROUP_SEAGRASS) {
+        feedingInput = 0.002 * smoothstep(20.0, 3.0, depth);
+    } else if (roundedGroup == GROUP_PELAGIC_PRED) {
+        feedingInput = 0.002 * sstGrad;
+    } else {
+        feedingInput = 0.0; // breeding migrants fast
+    }
+
+    feeding += feedingInput * u_dt;
+    feeding -= FEEDING_DECAY * feeding * u_dt;
+    feeding = clamp(feeding, 0.0, 1.0);
+
+    imageStore(outTex, px, vec4(density, specGroup, migDir, feeding));
 }
 )";
 }
