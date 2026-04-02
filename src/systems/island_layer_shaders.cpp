@@ -1959,8 +1959,20 @@ void main() {
 
                 // Depth-darken seabed
                 seabed *= 0.4 + 0.6 * transparency;
-
                 color = mix(color, seabed, transparency);
+
+                // Surf/white water at reef edge and coastline
+                if (depth < 3.0) {
+                    float coastDist = texture(u_terrain, uv).a;
+                    float waveH = abs(oceanSfc.b);
+                    // Breaking waves: white foam at very shallow water
+                    float surfIntensity = clamp((3.0 - depth) / 3.0, 0.0, 1.0);
+                    surfIntensity *= clamp(waveH * 2.0 + 0.3, 0.0, 1.0);
+                    // Animated foam pattern
+                    float foamNoise = licHash(uv * 500.0 + float(u_tick) * 0.03);
+                    surfIntensity *= (0.5 + foamNoise * 0.7);
+                    color = mix(color, vec3(0.9, 0.95, 1.0), surfIntensity * 0.6);
+                }
             }
 
             // ── Sediment plume where rivers meet ocean ──
@@ -2017,13 +2029,38 @@ void main() {
             color *= lighting;
         } else {
             // Land surface
-            if (elev < 5.0) {
-                color = vec3(0.85, 0.78, 0.58); // beach
-                color *= 0.9 + 0.2 * licHash(uv * 200.0); // sand texture
+            if (elev < 3.0) {
+                // Wet beach near waterline
+                vec3 wetSand = vec3(0.55, 0.48, 0.35);
+                float sandN = licHash(uv * 250.0);
+                color = wetSand * (0.85 + 0.3 * sandN);
+            } else if (elev < 8.0) {
+                // Dry beach with shells and debris
+                vec3 drySand = vec3(0.88, 0.82, 0.6);
+                float sandN = licHash(uv * 200.0);
+                float shellN = licHash(uv * 500.0);
+                color = drySand * (0.9 + 0.2 * sandN);
+                if (shellN > 0.9) color = mix(color, vec3(0.95, 0.92, 0.85), 0.3); // shells
             } else {
-                float t = clamp((elev - 5.0) / 800.0, 0.0, 1.0);
-                color = mix(vec3(0.28, 0.5, 0.15), vec3(0.45, 0.38, 0.28), t);
-                if (t > 0.8) color = mix(color, vec3(0.85, 0.85, 0.88), (t - 0.8) / 0.2);
+                float t = clamp((elev - 8.0) / 800.0, 0.0, 1.0);
+                vec3 lowland = vec3(0.3, 0.5, 0.15);
+                vec3 highland = vec3(0.45, 0.38, 0.25);
+                vec3 rockPeak = vec3(0.55, 0.52, 0.48);
+                vec3 snow = vec3(0.9, 0.9, 0.93);
+
+                if (t < 0.5) color = mix(lowland, highland, t / 0.5);
+                else if (t < 0.85) color = mix(highland, rockPeak, (t - 0.5) / 0.35);
+                else color = mix(rockPeak, snow, (t - 0.85) / 0.15);
+
+                // Rock outcrops on steep terrain
+                float slopeHere = texture(u_terrain, uv).b;
+                if (slopeHere > 0.5) {
+                    vec3 rockCol = vec3(0.45, 0.4, 0.35);
+                    float rockN = licHash(uv * 150.0);
+                    rockCol *= 0.8 + 0.4 * rockN;
+                    float rockBlend = clamp((slopeHere - 0.5) * 3.0, 0.0, 0.8);
+                    color = mix(color, rockCol, rockBlend);
+                }
             }
 
 )" R"(
