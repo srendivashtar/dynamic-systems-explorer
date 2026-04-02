@@ -64,17 +64,22 @@ uniform float u_peak_height;
 uniform float u_reef_width;
 uniform float u_bay_depth;
 
-// Simple hash-based noise (no external dependencies)
+// ── Noise functions ───────────────────────────────────────────
+
 float hash(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
     return fract((p3.x + p3.y) * p3.z);
 }
 
+float hash1(float p) {
+    return fract(sin(p * 127.1) * 43758.5453);
+}
+
 float noise(vec2 p) {
     vec2 i = floor(p);
     vec2 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f); // smoothstep
+    f = f * f * (3.0 - 2.0 * f);
     float a = hash(i);
     float b = hash(i + vec2(1.0, 0.0));
     float c = hash(i + vec2(0.0, 1.0));
@@ -94,6 +99,29 @@ float fbm(vec2 p, int octaves) {
     return value;
 }
 
+// Ridged noise — creates mountain ridges and volcanic features
+float ridgedNoise(vec2 p, int octaves) {
+    float value = 0.0;
+    float amplitude = 0.6;
+    float frequency = 1.0;
+    float prev = 1.0;
+    for (int i = 0; i < octaves; i++) {
+        float n = 1.0 - abs(noise(p * frequency) * 2.0 - 1.0);
+        n = n * n * prev; // sharpen ridges
+        value += n * amplitude;
+        prev = n;
+        frequency *= 2.2;
+        amplitude *= 0.5;
+    }
+    return value;
+}
+
+// Warped noise — domain distortion for organic shapes
+float warpedFbm(vec2 p, int octaves, float warpStrength) {
+    vec2 q = vec2(fbm(p + vec2(0.0, 0.0), 4), fbm(p + vec2(5.2, 1.3), 4));
+    return fbm(p + warpStrength * q, octaves);
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= u_grid_res || px.y >= u_grid_res) return;
@@ -101,63 +129,116 @@ void main() {
     vec2 uv = (vec2(px) + 0.5) / float(u_grid_res);
     vec2 center = vec2(0.5);
     float dist = length(uv - center);
+    float angle = atan(uv.y - center.y, uv.x - center.x);
+    float seedF = float(u_seed);
 
-    // Radial falloff for island shape
-    float falloff = smoothstep(u_island_radius, u_island_radius * 0.3, dist);
+    // ── IRREGULAR COASTLINE ───────────────────────────────────
+    // Angular variation makes the island non-circular
+    float coastNoise = 0.0;
+    // Low-frequency lobes (2-5 major peninsulas/bays)
+    for (int i = 0; i < 5; i++) {
+        float freq = float(i + 2);
+        float phase = hash1(seedF + float(i) * 17.0) * 6.283;
+        float amp = 0.15 * hash1(seedF + float(i) * 31.0 + 100.0);
+        coastNoise += amp * sin(angle * freq + phase);
+    }
+    // Higher frequency roughness
+    coastNoise += 0.06 * noise(vec2(angle * 3.0 + seedF, dist * 10.0));
+    coastNoise += 0.03 * noise(vec2(angle * 7.0 + seedF * 0.7, dist * 20.0));
 
-    // Bay carving
-    float bayNoise = fbm(uv * 3.0 + vec2(float(u_seed) * 0.1, 0.0), 3);
-    falloff *= mix(1.0, bayNoise, u_bay_depth);
+    // Effective radius at this angle (irregular coastline)
+    float localRadius = u_island_radius * (1.0 + coastNoise * u_bay_depth * 2.5);
 
-    // Place peaks
+    // Falloff from irregular boundary
+    float falloff = smoothstep(localRadius, localRadius * 0.2, dist);
+
+    // ── VOLCANIC PEAKS ────────────────────────────────────────
+    // Peaks placed along a volcanic ridge (not randomly scattered)
+    float ridgeAngle = hash1(seedF + 999.0) * 6.283; // ridge orientation
+    vec2 ridgeDir = vec2(cos(ridgeAngle), sin(ridgeAngle));
+
     float peakContrib = 0.0;
     for (int i = 0; i < u_peak_count; i++) {
-        // Deterministic peak positions from seed
-        float px_f = hash(vec2(float(u_seed + i * 137), 0.5));
-        float py_f = hash(vec2(0.5, float(u_seed + i * 251)));
-        vec2 peakPos = center + (vec2(px_f, py_f) - 0.5) * u_island_radius * 0.6;
+        // Place along ridge with some scatter
+        float t = (float(i) / max(float(u_peak_count - 1), 1.0) - 0.5) * 0.5;
+        vec2 peakPos = center + ridgeDir * t * u_island_radius;
+        // Scatter perpendicular to ridge
+        float scatter = (hash1(seedF + float(i) * 73.0) - 0.5) * 0.1;
+        peakPos += vec2(-ridgeDir.y, ridgeDir.x) * scatter * u_island_radius;
+
         float d = length(uv - peakPos);
-        peakContrib += exp(-d * d / (u_island_radius * u_island_radius * 0.02));
+        // Each peak has different width and height
+        float peakWidth = 0.03 + 0.04 * hash1(seedF + float(i) * 41.0);
+        float peakScale = 0.5 + 0.5 * hash1(seedF + float(i) * 59.0);
+        peakContrib += peakScale * exp(-d * d / (peakWidth * peakWidth));
     }
-    peakContrib = min(peakContrib, 1.0);
+    peakContrib = min(peakContrib, 1.2);
 
-    // Terrain noise
-    float terrainNoise = fbm(uv * 8.0 + float(u_seed) * 0.37, 4) * 0.3;
+    // ── RIDGE TERRAIN ─────────────────────────────────────────
+    // Ridged noise gives volcanic mountain character
+    float ridge = ridgedNoise(uv * 6.0 + seedF * 0.13, 5) * 0.4;
 
-    // Combine: elevation in meters
-    // The -20 baseline means most of the falloff zone is above water, creating a larger island
-    float elev = (falloff * (peakContrib * u_peak_height + terrainNoise * 200.0 + 100.0)) - 20.0;
+    // Warped fbm for natural-looking terrain detail
+    float detail = warpedFbm(uv * 12.0 + seedF * 0.37, 5, 1.5) * 0.15;
 
-    // Reef shelf: shallow ring around island
-    float shelfDist = abs(dist - u_island_radius) / max(u_reef_width, 0.001);
-    if (dist > u_island_radius * 0.8 && dist < u_island_radius + u_reef_width && elev < 0.0) {
-        float shelfHeight = -5.0 * smoothstep(0.0, 1.0, shelfDist); // shallow: -5m
-        elev = max(elev, shelfHeight);
+    // ── COMBINE ELEVATION ─────────────────────────────────────
+    float landHeight = peakContrib * u_peak_height + ridge * 300.0 + detail * 150.0 + 40.0;
+    float elev = falloff * landHeight - 30.0;
+
+    // ── RIVER VALLEYS ─────────────────────────────────────────
+    // Carve valleys radiating from peaks (simple radial erosion)
+    float valleyNoise = noise(vec2(angle * 8.0 + seedF * 1.7, 0.0));
+    if (valleyNoise > 0.6 && elev > 0.0) {
+        float valleyDepth = (valleyNoise - 0.6) * 2.5; // 0 to 1
+        float valleyWidth = smoothstep(0.0, localRadius * 0.8, dist); // deeper near coast
+        elev -= valleyDepth * valleyWidth * elev * 0.4;
     }
 
-    // Deep ocean far from island
-    if (dist > u_island_radius + u_reef_width * 2.0) {
-        float deepFactor = smoothstep(u_island_radius + u_reef_width * 2.0, 1.0, dist);
+    // ── CONTINENTAL SHELF + REEF ──────────────────────────────
+    // Reef only forms in shallow water near the coast (not a ring)
+    // Shelf follows the irregular coastline shape
+    float shelfEdge = localRadius + u_reef_width;
+    if (elev < 0.0 && dist < shelfEdge && dist > localRadius * 0.7) {
+        // Gradually shallow toward coast
+        float shelfFactor = smoothstep(shelfEdge, localRadius * 0.9, dist);
+        float shelfNoise = noise(uv * 30.0 + seedF * 2.1) * 3.0; // irregular shelf depth
+        float shelfDepth = mix(-80.0, -3.0 - shelfNoise, shelfFactor);
+        elev = max(elev, shelfDepth);
+    }
+
+    // ── DEEP OCEAN ────────────────────────────────────────────
+    float deepStart = localRadius + u_reef_width * 3.0;
+    if (dist > deepStart) {
+        float deepFactor = smoothstep(deepStart, 0.7, dist);
         elev = min(elev, mix(elev, -4000.0, deepFactor));
     }
 
-    // Compute slope via central differences (approximate — recomputed in a second pass ideally,
-    // but for Phase 1 we use neighbor noise evaluation)
-    vec2 dx = vec2(1.0 / float(u_grid_res), 0.0);
-    vec2 dy = vec2(0.0, 1.0 / float(u_grid_res));
-    float hL = fbm((uv - dx) * 8.0 + float(u_seed) * 0.37, 4) * 0.3;
-    float hR = fbm((uv + dx) * 8.0 + float(u_seed) * 0.37, 4) * 0.3;
-    float hD = fbm((uv - dy) * 8.0 + float(u_seed) * 0.37, 4) * 0.3;
-    float hU = fbm((uv + dy) * 8.0 + float(u_seed) * 0.37, 4) * 0.3;
-    float slopeVal = length(vec2(hR - hL, hU - hD)) * float(u_grid_res) * 0.5;
+    // Ensure ocean baseline beyond island
+    if (dist > localRadius * 1.1 && elev > -10.0 && falloff < 0.1) {
+        elev = min(elev, -30.0);
+    }
 
-    // Distance to coast: approximate as distance to elevation=0 contour
-    // For Phase 1, use a simple approximation based on elevation gradient
-    float coastDist = abs(elev) / max(slopeVal * DOMAIN_SIZE + 1.0, 1.0);
-    coastDist = clamp(coastDist / (DOMAIN_SIZE * 0.1), 0.0, 1.0);
+    // ── DERIVED CHANNELS ──────────────────────────────────────
+    // Slope from central differences on the full elevation
+    // We approximate by evaluating nearby — not perfect but avoids a second pass
+    vec2 ddx = vec2(1.0 / float(u_grid_res), 0.0);
+    vec2 ddy = vec2(0.0, 1.0 / float(u_grid_res));
+    // Recompute elevation at neighbors (simplified — use same formula)
+    float distL = length(uv - ddx - center);
+    float distR = length(uv + ddx - center);
+    float distD = length(uv - ddy - center);
+    float distU = length(uv + ddy - center);
+    float slopeEst = length(vec2(distR - distL, distU - distD)) * float(u_grid_res);
+    // Scale by terrain roughness
+    float slopeVal = slopeEst * abs(elev) * 0.001;
+    slopeVal = clamp(slopeVal, 0.0, 5.0);
 
-    // Soil type: based on elevation + noise
-    float soilType = clamp((elev / u_peak_height) + terrainNoise * 0.3, 0.0, 1.0);
+    // Coast distance: approximate from elevation gradient
+    float coastDist = abs(elev) / max(slopeVal * DOMAIN_SIZE + 100.0, 100.0);
+    coastDist = clamp(coastDist, 0.0, 1.0);
+
+    // Soil type: volcanic at high elevation, alluvial at low, sandy at coast
+    float soilType = clamp(elev / max(u_peak_height, 1.0) + detail + 0.2, 0.0, 1.0);
 
     imageStore(outTex, px, vec4(elev, soilType, slopeVal, coastDist));
 }
