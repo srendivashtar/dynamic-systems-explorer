@@ -2309,28 +2309,19 @@ void main() {
             }
         }
 
-        // ── TERRAIN-INTERACTING VOLUMETRIC CLOUDS ─────────────
-        // Three cloud layers that wrap around terrain:
-        // Low orographic (50-400m): hugs hills, fills valleys, driven by humidity
-        // Mid cumulus (400-1200m): main clouds, interact with peaks
-        // High cirrus (1500-2500m): thin, above most terrain
+        // ── REALISTIC VOLUMETRIC CLOUDS ──────────────────────
         float hs = u_cam_height * 30.0;
+        float mToWorld = hs / (DOMAIN_SIZE * u_cam_height);
 
-        // Cloud color varies with time of day
-        vec3 dayCloud = vec3(0.95, 0.95, 0.98) + vec3(0.05, 0.03, 0.01) * max(dot(sunDir, vec3(0,1,0)), 0.0);
-        vec3 nightCloud = vec3(0.1, 0.12, 0.18);
-        vec3 dawnCloud = vec3(0.95, 0.65, 0.45);
-        vec3 cloudCol = mix(nightCloud, dayCloud, dayFactor);
-        cloudCol = mix(cloudCol, dawnCloud, twilightFactor * 0.6);
+        // FBM cloud noise: multi-octave for billowy shapes
+        // (can't call the preamble's fbm since it's not in this shader scope)
+        // Inline 3-octave FBM using licHash as base
+        // Uses 3D position for true volumetric shape
 
         if (rd.y != 0.0) {
-            // Layer definitions: base/top in real meters, converted to world units
-            // Low: 50-400m, Mid: 400-1200m, High: 1500-2500m
-            float mToWorld = hs / (DOMAIN_SIZE * u_cam_height);
-            // Lowered cloud altitudes to interact with terrain
             float layerBases[3] = float[3](20.0 * mToWorld, 200.0 * mToWorld, 800.0 * mToWorld);
             float layerTops[3]  = float[3](250.0 * mToWorld, 700.0 * mToWorld, 1500.0 * mToWorld);
-            int layerSteps[3] = int[3](10, 8, 5); // more steps for low layer
+            int layerSteps[3] = int[3](12, 10, 6);
 
             for (int layer = 0; layer < 3; layer++) {
                 float cBase = layerBases[layer];
@@ -2342,59 +2333,104 @@ void main() {
                 tExit  = min(tExit, hit.dist);
 
                 if (tExit > tEntry && tExit > 0.0) {
-                    float accum = 0.0;
+                    vec3 cloudAccumCol = vec3(0.0);
+                    float cloudAccumAlpha = 0.0;
                     int steps = layerSteps[layer];
                     float cdt = (tExit - tEntry) / float(steps);
+
                     for (int ci = 0; ci < steps; ci++) {
                         float tc = tEntry + (float(ci) + 0.5) * cdt;
                         vec3 cp = camPos + rd * tc;
                         vec2 cuv = clamp(cp.xz + vec2(0.5), vec2(0.01), vec2(0.99));
 
-                        // CHECK: is this sample point inside terrain? If so, no cloud here
                         float terrH = worldHeight(cuv);
-                        if (cp.y < terrH) continue; // below terrain surface — skip
-
-                        // Distance above terrain surface at this point
+                        if (cp.y < terrH) continue;
                         float aboveTerrain = cp.y - max(terrH, 0.0);
 
+                        // Base cloud density from simulation
                         float cd = 0.0;
                         if (layer == 0) {
-                            // Low orographic cloud: hugs terrain, fills valleys
                             float h = texture(u_atmo_sfc, cuv).b;
-                            cd = max(0.0, h - 0.6) * 2.0; // higher threshold, less cloud
-                            // Gentle proximity boost near terrain
-                            float proximityBoost = 1.0 / (1.0 + aboveTerrain * 30.0);
-                            cd *= (1.0 + proximityBoost);
-                            // Orographic enhancement (reduced)
-                            vec4 atmoLocal = texture(u_atmo_sfc, cuv);
-                            float windSpd = length(atmoLocal.rg);
-                            float slopeLocal = texture(u_terrain, cuv).b;
-                            cd *= (1.0 + slopeLocal * windSpd * 0.1);
+                            cd = max(0.0, h - 0.6) * 2.0;
+                            cd *= 1.0 + 1.0 / (1.0 + aboveTerrain * 30.0);
                         } else if (layer == 1) {
-                            // Mid cumulus: main simulation cloud data
                             cd = texture(u_atmo_mid_layer, cuv).a;
-                            // Orographic boost: more cloud where terrain forces air up
                             if (terrH > 0.0) cd *= 1.5;
                         } else {
-                            // High cirrus: thin wispy
-                            float slopeProxy = texture(u_terrain, cuv).b;
-                            cd = slopeProxy * 0.12;
+                            cd = texture(u_terrain, cuv).b * 0.1;
                         }
 
-                        // 3D noise shapes the cloud volume
-                        float cn = licHash(cuv * (8.0 + float(layer) * 6.0) + float(u_tick) * 0.0003 + cp.y * 20.0);
-                        cd *= (0.3 + cn * 0.9);
-                        accum += cd * cdt * 5.0; // reduced accumulation rate
-                    }
-                    // Nonlinear opacity: mostly transparent, dense only at high values
-                    // pow(x, 3) makes low values nearly invisible, high values opaque
-                    accum = clamp(accum, 0.0, 1.0);
-                    float opacity = accum * accum * accum; // cubic falloff
-                    opacity = clamp(opacity, 0.0, 0.6);
-                    if (layer == 0) opacity *= 0.5;  // low clouds: subtle mist
-                    if (layer == 2) opacity *= 0.2;  // cirrus: wispy thin
+                        if (cd < 0.01) continue;
 
-                    color = mix(color, cloudCol, opacity);
+                        // ── Multi-octave 3D cloud noise for billowy shapes ──
+                        // Wind-driven distortion: stretch clouds along wind direction
+                        vec4 atmoW = texture(u_atmo_sfc, cuv);
+                        vec2 windDir = atmoW.rg * 0.0001 * float(u_tick); // drift with wind
+                        vec3 noisePos = vec3(cuv + windDir, cp.y * 15.0);
+
+                        // 4 octaves of noise for cloud shape
+                        float n = 0.0;
+                        float amp = 0.5;
+                        float freq = 6.0;
+                        for (int oct = 0; oct < 4; oct++) {
+                            n += amp * licHash(noisePos.xz * freq + noisePos.y * freq * 0.7 + float(oct) * 7.7);
+                            freq *= 2.1;
+                            amp *= 0.45;
+                        }
+
+                        // Shape: cloud density * noise, threshold to create gaps
+                        float shaped = cd * (n * 1.5 - 0.25);
+                        shaped = max(0.0, shaped);
+
+                        // Vertical shape: denser in middle of layer, wispy at edges
+                        float layerPos = (cp.y - cBase) / max(cTop - cBase, 0.001);
+                        float vertShape = 4.0 * layerPos * (1.0 - layerPos); // parabola: 0 at base/top, 1 at middle
+                        shaped *= vertShape;
+
+                        if (shaped < 0.005) continue;
+
+                        // ── Cloud lighting ──
+                        // Self-shadowing: estimate light through cloud above this point
+                        float heightInCloud = layerPos;
+                        float lightAmount = 0.3 + 0.7 * heightInCloud; // bottom=dark, top=bright
+
+                        // Sun-facing side brighter
+                        float sunFacing = max(dot(normalize(vec3(cuv.x - 0.5, cp.y, cuv.y - 0.5)), sunDir), 0.0);
+                        lightAmount += sunFacing * 0.3;
+
+                        // Cloud color with lighting
+                        vec3 litCloud = vec3(0.95, 0.94, 0.92) * lightAmount * dayFactor; // bright sunlit top
+                        vec3 darkCloud = vec3(0.35, 0.38, 0.45) * dayFactor;              // shadowed underside
+                        vec3 sampleCol = mix(darkCloud, litCloud, lightAmount);
+
+                        // Dawn/dusk: warm rim lighting
+                        if (twilightFactor > 0.05) {
+                            vec3 warmRim = vec3(0.95, 0.6, 0.35) * twilightFactor * lightAmount;
+                            sampleCol += warmRim * 0.5;
+                        }
+
+                        // Night: dim blue
+                        if (dayFactor < 0.3) {
+                            sampleCol = mix(vec3(0.06, 0.08, 0.12), sampleCol, dayFactor / 0.3);
+                        }
+
+                        // Accumulate with front-to-back alpha blending
+                        float stepAlpha = shaped * cdt * 4.0;
+                        stepAlpha = clamp(stepAlpha, 0.0, 0.15); // limit per-step contribution
+                        cloudAccumCol += sampleCol * stepAlpha * (1.0 - cloudAccumAlpha);
+                        cloudAccumAlpha += stepAlpha * (1.0 - cloudAccumAlpha);
+
+                        if (cloudAccumAlpha > 0.85) break; // early out when opaque
+                    }
+
+                    // Layer opacity caps
+                    if (layer == 0) cloudAccumAlpha *= 0.4;  // mist: subtle
+                    if (layer == 2) cloudAccumAlpha *= 0.25; // cirrus: thin
+                    cloudAccumAlpha = min(cloudAccumAlpha, 0.7);
+
+                    if (cloudAccumAlpha > 0.005) {
+                        color = color * (1.0 - cloudAccumAlpha) + cloudAccumCol;
+                    }
                 }
             }
         }
