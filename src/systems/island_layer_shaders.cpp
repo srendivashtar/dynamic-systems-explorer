@@ -2050,21 +2050,41 @@ void main() {
                 }
             }
 
-            // Specular highlight + water sparkle for variation
+            // ── Realistic water surface: Fresnel + specular + subsurface ──
             vec3 hitWorldPos = vec3(hit.uv.x - 0.5, hit.height, hit.uv.y - 0.5);
-            // Perturb water normal with waves for sparkle spread
+            vec3 viewDir = normalize(camPos - hitWorldPos);
+
+            // Wave-perturbed water normal
             float waveNx = licHash(uv * 400.0 + float(u_tick) * 0.01) - 0.5;
             float waveNz = licHash(uv * 400.0 + float(u_tick) * 0.01 + 5.5) - 0.5;
-            vec3 waterN = normalize(vec3(waveNx * 0.3, 1.0, waveNz * 0.3));
-            vec3 halfDir = normalize(sunDir + normalize(camPos - hitWorldPos));
+            vec3 waterN = normalize(vec3(waveNx * 0.25, 1.0, waveNz * 0.25));
+
+            // Fresnel (Schlick approximation): reflective at grazing angles
+            float cosTheta = max(dot(viewDir, waterN), 0.0);
+            float F0 = 0.02; // water refractive index
+            float fresnel = F0 + (1.0 - F0) * pow(1.0 - cosTheta, 5.0);
+
+            // Reflected sky color at this angle
+            vec3 reflDir = reflect(-viewDir, waterN);
+            float reflSkyT = clamp(reflDir.y * 2.0 + 0.3, 0.0, 1.0);
+            vec3 reflSky = mix(vec3(0.55, 0.68, 0.88), vec3(0.22, 0.38, 0.75), reflSkyT) * dayFactor;
+            reflSky += vec3(0.03, 0.04, 0.06) * (1.0 - dayFactor); // night reflection
+
+            // Subsurface scattering: light penetrates and comes back green-blue
+            float sss = clamp(1.0 - depth / 30.0, 0.0, 0.5) * dayFactor;
+            vec3 subsurfaceCol = vec3(0.05, 0.25, 0.2); // green-blue glow
+
+            // Combine: fresnel blend between refracted (water color) and reflected (sky)
+            color = mix(color, reflSky, fresnel) + subsurfaceCol * sss;
+
+            // Specular sun/moon sparkle
+            vec3 lightDir = (dayFactor > 0.3) ? sunDir : moonDir;
+            vec3 halfDir = normalize(lightDir + viewDir);
             float spec = pow(max(dot(waterN, halfDir), 0.0), 64.0);
-            color += vec3(1.0, 0.95, 0.85) * spec * 0.7 * dayFactor;
+            float specBright = mix(0.1, 0.7, dayFactor);
+            color += vec3(1.0, 0.95, 0.85) * spec * specBright;
 
-            // Fresnel-ish darkening at steep view angles
-            float viewDot = abs(dot(normalize(camPos - vec3(uv.x - 0.5, 0, uv.y - 0.5)), vec3(0,1,0)));
-            color *= 0.5 + 0.5 * viewDot;
-
-            color *= lighting;
+            color *= lightColor;
         } else {
             // Land surface
             if (elev < 3.0) {
