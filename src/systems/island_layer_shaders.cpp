@@ -1524,9 +1524,19 @@ RayHit marchRay(vec3 ro, vec3 rd) {
 
         // Map world XZ to UV (domain is centered at 0.5, 0.5)
         vec2 uv = p.xz + vec2(0.5);
+        bool inDomain = (uv.x > -0.05 && uv.x < 1.05 && uv.y > -0.05 && uv.y < 1.05);
 
-        // Out of bounds
-        if (uv.x < -0.1 || uv.x > 1.1 || uv.y < -0.1 || uv.y > 1.1) {
+        // Outside domain: only check water plane (infinite ocean)
+        if (!inDomain) {
+            if (p.y <= WATER_LEVEL) {
+                float tWater = (ro.y - WATER_LEVEL) / max(-rd.y, 0.0001);
+                vec3 pw = ro + rd * tWater;
+                hit.uv = pw.xz + vec2(0.5);
+                hit.height = WATER_LEVEL;
+                hit.hitWater = true;
+                hit.dist = tWater;
+                return hit;
+            }
             t += dt;
             if (t > tMax) break;
             continue;
