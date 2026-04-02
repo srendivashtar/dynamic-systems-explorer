@@ -1781,8 +1781,13 @@ void main() {
         float sunDiffuse = max(dot(normal, sunDir), 0.0);
         float moonDiffuse = max(dot(normal, moonDir), 0.0);
         // Lighting as vec3: warm sunlight, no blue bias on land
-        vec3 dayAmbient = vec3(0.3, 0.28, 0.22); // reduced ambient for more contrast
-        vec3 dayDirect = vec3(1.2, 1.05, 0.8) * sunDiffuse; // stronger sunlight for sharper shadows
+        // Ambient occlusion: valleys are darker (neighbors are higher on average)
+        float avgNeighborH = (hL + hR + hD + hU) * 0.25;
+        float selfH = worldHeight(uv);
+        float ao = clamp(1.0 - (avgNeighborH - selfH) * 15.0, 0.5, 1.0);
+
+        vec3 dayAmbient = vec3(0.25, 0.23, 0.18) * ao; // darker ambient + AO in valleys
+        vec3 dayDirect = vec3(1.4, 1.2, 0.85) * sunDiffuse; // strong warm sunlight
         vec3 nightAmbient = vec3(0.1, 0.12, 0.18); // cool moonlight ambient
         vec3 nightDirect = vec3(0.15, 0.2, 0.3) * moonDiffuse; // blue moonlight
         vec3 lightColor = mix(nightAmbient + nightDirect, dayAmbient + dayDirect, dayFactor);
@@ -1985,11 +1990,15 @@ void main() {
                 }
             }
 
-            // Specular highlight
+            // Specular highlight + water sparkle for variation
             vec3 hitWorldPos = vec3(hit.uv.x - 0.5, hit.height, hit.uv.y - 0.5);
+            // Perturb water normal with waves for sparkle spread
+            float waveNx = licHash(uv * 400.0 + float(u_tick) * 0.01) - 0.5;
+            float waveNz = licHash(uv * 400.0 + float(u_tick) * 0.01 + 5.5) - 0.5;
+            vec3 waterN = normalize(vec3(waveNx * 0.3, 1.0, waveNz * 0.3));
             vec3 halfDir = normalize(sunDir + normalize(camPos - hitWorldPos));
-            float spec = pow(max(dot(vec3(0,1,0), halfDir), 0.0), 128.0);
-            color += vec3(1.0, 0.95, 0.85) * spec * 0.5;
+            float spec = pow(max(dot(waterN, halfDir), 0.0), 64.0);
+            color += vec3(1.0, 0.95, 0.85) * spec * 0.7 * dayFactor;
 
             // Fresnel-ish darkening at steep view angles
             float viewDot = abs(dot(normalize(camPos - vec3(uv.x - 0.5, 0, uv.y - 0.5)), vec3(0,1,0)));
