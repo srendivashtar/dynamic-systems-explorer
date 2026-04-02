@@ -1818,11 +1818,71 @@ void main() {
             float depthT = clamp(depth / 200.0, 0.0, 1.0);
             color = mix(shallowTurq, deepBlue, depthT);
 
-            // Coral visible in shallow
-            if (depth < 15.0 && coralCover > 0.05) {
-                vec3 coral = mix(vec3(0.5, 0.35, 0.2), vec3(0.85, 0.55, 0.25), reefHealth);
-                float transparency = clamp(1.0 - depth / 15.0, 0.0, 0.7);
-                color = mix(color, coral, transparency * coralCover);
+            // ── Detailed reef and seabed rendering ─────────────
+            if (depth < 20.0) {
+                float transparency = clamp(1.0 - depth / 20.0, 0.0, 0.8);
+                float algaeCover = reefData.g;
+                float invertDensity = reefData.b;
+
+                // Sandy seabed as base
+                vec3 seabed = vec3(0.65, 0.6, 0.45); // sand
+                float sandTexture = licHash(uv * 180.0) * 0.15;
+                seabed *= 0.9 + sandTexture;
+
+                // Seagrass beds: green patches on shallow sand
+                if (algaeCover > 0.1 && coralCover < 0.15 && depth > 2.0 && depth < 12.0) {
+                    vec3 seagrass = vec3(0.15, 0.4, 0.12);
+                    float grassNoise = licHash(uv * 100.0 + 5.5);
+                    seagrass *= 0.7 + 0.6 * grassNoise; // blade texture
+                    seabed = mix(seabed, seagrass, clamp(algaeCover * 2.0, 0.0, 0.7));
+                }
+
+                // Coral: different morphology colors
+                if (coralCover > 0.05) {
+                    float waveH = abs(oceanSfc.b);
+                    // Branching coral (calm water): pink/orange
+                    vec3 branchingCol = vec3(0.85, 0.45, 0.35); // pink-orange
+                    // Massive coral (wavy water): brown/yellow
+                    vec3 massiveCol = vec3(0.7, 0.55, 0.25); // golden-brown
+                    // Encrusting coral: purple
+                    vec3 encrustCol = vec3(0.5, 0.3, 0.55); // purple
+
+                    // Mix based on wave exposure
+                    float waveFactor = clamp(waveH * 2.0, 0.0, 1.0);
+                    vec3 coralCol = mix(branchingCol, massiveCol, waveFactor);
+
+                    // Add encrusting on steep areas
+                    float slopeVal = texture(u_terrain, uv).b;
+                    coralCol = mix(coralCol, encrustCol, clamp(slopeVal * 0.5, 0.0, 0.3));
+
+                    // Coral polyp texture at different scales
+                    float polyp1 = licHash(uv * 250.0);
+                    float polyp2 = licHash(uv * 80.0 + 3.3);
+                    coralCol *= 0.7 + 0.5 * polyp1 * 0.6 + 0.3 * polyp2;
+
+                    // Bleached coral: white where health is low
+                    if (reefHealth < 0.4) {
+                        vec3 bleached = vec3(0.9, 0.88, 0.82); // bone white
+                        float bleachStr = 1.0 - reefHealth / 0.4;
+                        coralCol = mix(coralCol, bleached, bleachStr * 0.7);
+                    }
+
+                    seabed = mix(seabed, coralCol, clamp(coralCover, 0.0, 0.9));
+                }
+
+                // Fish schools: tiny bright sparkles over healthy reef
+                if (invertDensity > 0.3 && reefHealth > 0.5) {
+                    float fishNoise = licHash(uv * 300.0 + float(u_tick) * 0.05);
+                    if (fishNoise > 0.92) {
+                        vec3 fishCol = vec3(0.9, 0.8, 0.3); // yellow flash
+                        seabed = mix(seabed, fishCol, 0.4);
+                    }
+                }
+
+                // Depth-darken seabed
+                seabed *= 0.4 + 0.6 * transparency;
+
+                color = mix(color, seabed, transparency);
             }
 
             // ── Sediment plume where rivers meet ocean ──
@@ -1884,52 +1944,126 @@ void main() {
                 if (t > 0.8) color = mix(color, vec3(0.85, 0.85, 0.88), (t - 0.8) / 0.2);
             }
 
-            // Flora — enhanced with canopy roughness and tree-crown bumps
+)" R"(
+            // ── Detailed vegetation rendering ────────────────────
             if (floraDensity > 0.01) {
-                float canopy = floraData.b; // canopy height 0-1
+                float canopy = floraData.b;
+                float baseType = floor(floraType);
+                float succession = fract(floraType) * 3.0; // 0=pioneer, 1=intermediate, 2=climax
+
+                // Rich color palette by vegetation type
                 vec3 vegColor;
-                // Base color by type
-                if (floraType < 0.5) vegColor = vec3(0.55, 0.72, 0.35);       // strand: light green
-                else if (floraType < 1.5) vegColor = vec3(0.12, 0.38, 0.18);  // mangrove: dark
-                else if (floraType < 2.5) vegColor = vec3(0.2, 0.55, 0.3);    // wetland: blue-green
-                else if (floraType < 3.5) vegColor = vec3(0.06, 0.32, 0.04);  // rainforest: deep green
-                else if (floraType < 4.5) vegColor = vec3(0.1, 0.4, 0.15);    // cloud forest: misty green
-                else vegColor = vec3(0.45, 0.45, 0.22);                       // scrub: olive
+                vec3 highlightCol; // sunlit leaf tips
+                if (baseType < 0.5) {
+                    // Strand: golden-green coastal grass
+                    vegColor = vec3(0.5, 0.65, 0.3);
+                    highlightCol = vec3(0.7, 0.8, 0.4);
+                } else if (baseType < 1.5) {
+                    // Mangrove: dark green-brown, dense
+                    vegColor = vec3(0.1, 0.3, 0.12);
+                    highlightCol = vec3(0.15, 0.4, 0.18);
+                } else if (baseType < 2.5) {
+                    // Wetland: bright green with water reflection
+                    vegColor = vec3(0.15, 0.5, 0.25);
+                    highlightCol = vec3(0.2, 0.6, 0.35);
+                } else if (baseType < 3.5) {
+                    // Rainforest: deep saturated green, multiple layers
+                    vegColor = vec3(0.04, 0.28, 0.03);
+                    highlightCol = vec3(0.1, 0.45, 0.08);
+                } else if (baseType < 4.5) {
+                    // Cloud forest: misty blue-green, moss-covered
+                    vegColor = vec3(0.08, 0.35, 0.18);
+                    highlightCol = vec3(0.15, 0.5, 0.3);
+                } else if (floraType > 5.3) {
+                    // Invasive species: yellowish-green, aggressive
+                    vegColor = vec3(0.35, 0.5, 0.1);
+                    highlightCol = vec3(0.5, 0.6, 0.15);
+                } else {
+                    // Scrub: olive-brown
+                    vegColor = vec3(0.4, 0.4, 0.18);
+                    highlightCol = vec3(0.55, 0.5, 0.25);
+                }
 
-                // Canopy crown texture: clusters of lighter/darker patches
-                float crownNoise1 = licHash(uv * 120.0); // individual tree scale
-                float crownNoise2 = licHash(uv * 40.0);  // canopy cluster scale
-                float crownBump = crownNoise1 * 0.4 + crownNoise2 * 0.3;
+                // ── Multi-scale canopy texture ──
+                // Large-scale patches (forest/clearing boundary)
+                float patch = licHash(uv * 15.0 + 1.1) * 0.3;
+                // Medium-scale tree clusters
+                float cluster = licHash(uv * 50.0) * 0.4;
+                // Individual tree crowns
+                float crown = licHash(uv * 150.0);
+                // Fine leaf texture
+                float leaf = licHash(uv * 400.0) * 0.2;
 
-                // Tree crown highlights: lit side of canopy is brighter
-                float canopyLight = 0.7 + 0.6 * crownBump;
-                vegColor *= canopyLight;
+                // Combine: darker in gaps, lighter on crown tops
+                float canopyTexture = patch + cluster * 0.5 + crown * 0.3 + leaf;
+                canopyTexture = clamp(canopyTexture * 0.8, 0.0, 1.0);
 
-                // Color variation within canopy: some trees slightly different hue
-                float hueShift = licHash(uv * 60.0 + 7.7) * 0.15 - 0.075;
-                vegColor.r += hueShift;
-                vegColor.b -= hueShift * 0.5;
+                // Mix base and highlight based on texture
+                vegColor = mix(vegColor * 0.7, highlightCol, canopyTexture * 0.5);
 
-                // Darker understory visible in gaps (low density = see through to ground)
-                vec3 understory = color * 0.5; // darkened ground beneath
-                float canopyCover = clamp(floraDensity * 2.0 * (0.5 + canopy), 0.0, 0.9);
+                // Emergent trees: occasional bright crowns poking above canopy
+                if (canopy > 0.6 && crown > 0.85) {
+                    vegColor = mix(vegColor, highlightCol * 1.3, 0.4);
+                }
 
-                // Perturb the normal for canopy bumpiness (affects hillshading)
+                // Succession stage affects appearance
+                if (succession < 0.5) {
+                    // Pioneer: sparse, lighter, more ground visible
+                    vegColor = mix(vegColor, vec3(0.4, 0.5, 0.2), 0.2);
+                } else if (succession > 1.8) {
+                    // Climax: dark, dense, towering canopy
+                    vegColor *= 0.85; // darker mature forest
+                }
+
+                // Fire scars: recently burned areas are black/brown
+                if (floraHealth < 0.15 && floraDensity < 0.1) {
+                    vec3 charred = vec3(0.12, 0.08, 0.05); // charcoal
+                    float charNoise = licHash(uv * 80.0 + 9.9);
+                    charred *= 0.7 + 0.6 * charNoise; // patchy burn
+                    vegColor = mix(charred, vegColor, clamp(floraHealth / 0.15, 0.0, 1.0));
+                }
+
+                // Flowering: seasonal color bursts (near zero-crossing of phenology)
+                float season = sin(float(u_tick) * 2.0 * 3.14159 / 10000.0);
+                if (abs(season) < 0.15 && floraHealth > 0.6) {
+                    float flowerNoise = licHash(uv * 200.0 + float(u_tick) * 0.001);
+                    if (flowerNoise > 0.8) {
+                        // Tropical flowers: red, yellow, white
+                        vec3 flowerCol = (flowerNoise > 0.93) ? vec3(0.9, 0.2, 0.2) :
+                                         (flowerNoise > 0.87) ? vec3(0.95, 0.8, 0.2) :
+                                                                 vec3(0.95, 0.9, 0.85);
+                        vegColor = mix(vegColor, flowerCol, 0.3);
+                    }
+                }
+
+                // Darker understory visible in gaps
+                vec3 understory = color * 0.4;
+                float canopyCover = clamp(floraDensity * 2.0 * (0.4 + canopy), 0.0, 0.92);
+
+                // Canopy normal perturbation for 3D crown bumps
                 vec3 canopyNormal = normal;
                 if (canopy > 0.1) {
-                    float bx = licHash(uv * 120.0 + 0.5) - 0.5;
-                    float bz = licHash(uv * 120.0 + 3.3) - 0.5;
-                    canopyNormal = normalize(normal + vec3(bx, 0, bz) * canopy * 0.8);
+                    float bx = licHash(uv * 150.0 + 0.5) - 0.5;
+                    float bz = licHash(uv * 150.0 + 3.3) - 0.5;
+                    canopyNormal = normalize(normal + vec3(bx, 0, bz) * canopy * 1.0);
                 }
                 float canopyDiffuse = max(dot(canopyNormal, sunDir), 0.0);
-                float canopyLighting = 0.3 + 0.7 * mix(0.15 + moonDiffuse * 0.25, canopyDiffuse, dayFactor);
-                vegColor *= canopyLighting / max(lighting, 0.01); // replace base lighting with canopy lighting
+                vec3 canopyLight = dayAmbient * 0.8 + dayDirect * canopyDiffuse;
+                canopyLight = mix(nightAmbient + nightDirect * moonDiffuse, canopyLight, dayFactor);
+                vegColor *= canopyLight;
 
                 // Health: unhealthy = desaturated, yellowing
-                float healthSat = mix(0.3, 1.0, clamp(floraHealth, 0.0, 1.0));
-                vec3 grey = vec3(dot(vegColor, vec3(0.3, 0.5, 0.2)));
-                vegColor = mix(grey, vegColor, healthSat);
-                if (floraHealth < 0.3) vegColor = mix(vegColor, vec3(0.5, 0.45, 0.2), 0.3); // yellowing
+                if (floraHealth < 0.6) {
+                    float healthT = clamp(floraHealth / 0.6, 0.0, 1.0);
+                    vec3 sickCol = vec3(0.45, 0.4, 0.2); // yellow-brown
+                    vegColor = mix(sickCol, vegColor, healthT);
+                }
+
+                // Lush forest near rivers (extra green)
+                float soilSed = soilData.a;
+                if (soilSed > 0.15) {
+                    vegColor = mix(vegColor, vegColor * vec3(0.8, 1.2, 0.8), clamp(soilSed, 0.0, 0.2));
+                }
 
                 color = mix(understory, vegColor, canopyCover);
             }
