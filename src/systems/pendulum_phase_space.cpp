@@ -18,15 +18,15 @@ static constexpr int NUM_MEASURES = 5;
 static std::vector<PhaseVarState> makeVars() {
     const double PI = 3.14159265358979323846;
     return {
-        {"theta1", "\xCE\xB8\xE2\x82\x81", 2.0,    -PI, PI},
-        {"theta2", "\xCE\xB8\xE2\x82\x82", 2.5,    -PI, PI},
-        {"omega1", "\xCF\x89\xE2\x82\x81", 0.0,    -10.0, 10.0},
-        {"omega2", "\xCF\x89\xE2\x82\x82", 0.0,    -10.0, 10.0},
-        {"L1",     "L\xE2\x82\x81",         1.0,    0.1, 3.0},
-        {"L2",     "L\xE2\x82\x82",         1.0,    0.1, 3.0},
-        {"m1",     "m\xE2\x82\x81",         1.0,    0.1, 10.0},
-        {"m2",     "m\xE2\x82\x82",         1.0,    0.1, 10.0},
-        {"gravity", "g",                     9.81,   0.1, 20.0},
+        {"theta1", "theta1", 2.0,    -PI, PI, "Initial angle of the upper arm (radians). 0=down, pi=up. Used as X axis by default."},
+        {"theta2", "theta2", 2.5,    -PI, PI, "Initial angle of the lower arm (radians). Used as Y axis by default."},
+        {"omega1", "omega1", 0.0,    -10.0, 10.0, "Initial angular velocity of the upper arm (rad/s). Non-zero values add kinetic energy."},
+        {"omega2", "omega2", 0.0,    -10.0, 10.0, "Initial angular velocity of the lower arm (rad/s). Try varying this as an axis."},
+        {"L1",     "L1",     1.0,    0.1, 3.0, "Length of the upper arm. Affects swing period and coupling strength."},
+        {"L2",     "L2",     1.0,    0.1, 3.0, "Length of the lower arm. Asymmetric lengths change the chaos boundary."},
+        {"m1",     "m1",     1.0,    0.1, 10.0, "Mass of the upper bob. Heavier upper mass reduces energy transfer to the lower arm."},
+        {"m2",     "m2",     1.0,    0.1, 10.0, "Mass of the lower bob. Heavier lower mass increases sensitivity to initial conditions."},
+        {"gravity", "g",     9.81,   0.1, 20.0, "Gravitational acceleration. Lower values make the system swing more slowly."},
     };
 }
 
@@ -53,9 +53,10 @@ void PendulumPhaseSpace::rebuildSliders() {
     for (int i = 0; i < (int)m_allVars.size(); i++) {
         if (i == m_axisX || i == m_axisY) continue;
         auto& v = m_allVars[i];
-        m_sliderParams.push_back({v.id, v.min, v.max, v.value, v.value});
+        m_sliderParams.push_back({v.id, v.min, v.max, v.value, v.value, v.tooltip});
     }
-    m_sliderParams.push_back({"max_steps", 100, 10000, (double)m_maxSteps, (double)m_maxSteps});
+    m_sliderParams.push_back({"max_steps", 100, 10000, (double)m_maxSteps, (double)m_maxSteps,
+        "Number of RK4 integration steps per pixel. More steps = finer detail but slower rendering."});
 }
 
 std::vector<std::string> PendulumPhaseSpace::varUniformNames() const {
@@ -277,6 +278,7 @@ std::string PendulumPhaseSpace::buildShaderSource() {
     s << "uniform int u_axis_y;\n";
     s << "uniform vec2 u_center;\n";
     s << "uniform vec2 u_range;\n";  // axis range
+    s << "uniform vec2 u_axis_min;\n"; // physical min of each axis (for tiling wrap)
     s << "uniform float u_zoom;\n";
     s << "uniform int u_max_steps;\n";
     s << "uniform int u_measure;\n";
@@ -337,6 +339,10 @@ void main() {
     // Map pixel to axis values
     float ax = u_center.x + (float(px.x)/float(u_resolution.x) - 0.5) * u_range.x / u_zoom;
     float ay = u_center.y + (float(px.y)/float(u_resolution.y) - 0.5) * u_range.y / u_zoom;
+
+    // Wrap into physical axis range for seamless tiling
+    ax = u_axis_min.x + mod(ax - u_axis_min.x, u_range.x);
+    ay = u_axis_min.y + mod(ay - u_axis_min.y, u_range.y);
 
     // Build variable array
     float vars[9] = float[9](theta1, theta2, omega1, omega2, L1, L2, m1, m2, gravity);
@@ -480,6 +486,7 @@ void PendulumPhaseSpace::recompileShader() {
 void PendulumPhaseSpace::dispatchCompute(int w, int h) {
     if (!m_colormapReady) {
         m_colormap.init();
+        m_colormap.select(2); // Inferno — vivid, no grey
         m_colormapReady = true;
     }
 
@@ -509,6 +516,8 @@ void PendulumPhaseSpace::dispatchCompute(int w, int h) {
     glUniform1i(glGetUniformLocation(m_computeProgram, "u_axis_y"), m_axisY);
     glUniform2f(glGetUniformLocation(m_computeProgram, "u_center"), (float)m_centerX, (float)m_centerY);
     glUniform2f(glGetUniformLocation(m_computeProgram, "u_range"), rangeX, rangeY);
+    glUniform2f(glGetUniformLocation(m_computeProgram, "u_axis_min"),
+                (float)m_allVars[m_axisX].min, (float)m_allVars[m_axisY].min);
     glUniform1f(glGetUniformLocation(m_computeProgram, "u_zoom"), (float)m_zoom);
     glUniform1i(glGetUniformLocation(m_computeProgram, "u_max_steps"), m_maxSteps);
     glUniform1i(glGetUniformLocation(m_computeProgram, "u_measure"), m_measure);
