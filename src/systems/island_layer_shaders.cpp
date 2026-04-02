@@ -2007,12 +2007,12 @@ void main() {
             }
         }
 
-        // ── MULTI-LAYER VOLUMETRIC CLOUDS ────────────────────
-        // Three cloud layers at different altitudes:
-        // Low stratus (200-500m): from atmo_surface humidity
-        // Mid cumulus (800-1500m): from atmo_mid cloud density
-        // High cirrus (2000-3000m): from atmo_upper temperature variation
-        float heightScale = u_cam_height * 30.0;
+        // ── TERRAIN-INTERACTING VOLUMETRIC CLOUDS ─────────────
+        // Three cloud layers that wrap around terrain:
+        // Low orographic (50-400m): hugs hills, fills valleys, driven by humidity
+        // Mid cumulus (400-1200m): main clouds, interact with peaks
+        // High cirrus (1500-2500m): thin, above most terrain
+        float hs = u_cam_height * 30.0;
 
         // Cloud color varies with time of day
         vec3 dayCloud = vec3(0.95, 0.95, 0.98) + vec3(0.05, 0.03, 0.01) * max(dot(sunDir, vec3(0,1,0)), 0.0);
@@ -2022,9 +2022,12 @@ void main() {
         cloudCol = mix(cloudCol, dawnCloud, twilightFactor * 0.6);
 
         if (rd.y != 0.0) {
-            // March through each cloud layer
-            float layerBases[3] = float[3](0.01 * heightScale, 0.04 * heightScale, 0.1 * heightScale);
-            float layerTops[3]  = float[3](0.025 * heightScale, 0.075 * heightScale, 0.15 * heightScale);
+            // Layer definitions: base/top in real meters, converted to world units
+            // Low: 50-400m, Mid: 400-1200m, High: 1500-2500m
+            float mToWorld = hs / (DOMAIN_SIZE * u_cam_height);
+            float layerBases[3] = float[3](50.0 * mToWorld, 400.0 * mToWorld, 1500.0 * mToWorld);
+            float layerTops[3]  = float[3](400.0 * mToWorld, 1200.0 * mToWorld, 2500.0 * mToWorld);
+            int layerSteps[3] = int[3](10, 8, 5); // more steps for low layer
 
             for (int layer = 0; layer < 3; layer++) {
                 float cBase = layerBases[layer];
@@ -2037,36 +2040,51 @@ void main() {
 
                 if (tExit > tEntry && tExit > 0.0) {
                     float accum = 0.0;
-                    int steps = 6;
+                    int steps = layerSteps[layer];
                     float cdt = (tExit - tEntry) / float(steps);
                     for (int ci = 0; ci < steps; ci++) {
                         float tc = tEntry + (float(ci) + 0.5) * cdt;
                         vec3 cp = camPos + rd * tc;
                         vec2 cuv = clamp(cp.xz + vec2(0.5), vec2(0.01), vec2(0.99));
 
+                        // CHECK: is this sample point inside terrain? If so, no cloud here
+                        float terrH = worldHeight(cuv);
+                        if (cp.y < terrH) continue; // below terrain surface — skip
+
+                        // Distance above terrain surface at this point
+                        float aboveTerrain = cp.y - max(terrH, 0.0);
+
                         float cd = 0.0;
                         if (layer == 0) {
-                            // Low stratus: from surface humidity
+                            // Low orographic cloud: hugs terrain, fills valleys
                             float h = texture(u_atmo_sfc, cuv).b;
-                            cd = max(0.0, h - 0.55) * 3.0; // only forms when humid
+                            cd = max(0.0, h - 0.4) * 3.0;
+                            // Denser close to terrain surface (fog/mist effect)
+                            float proximityBoost = 1.0 / (1.0 + aboveTerrain * 20.0);
+                            cd *= (1.0 + proximityBoost * 2.0);
+                            // Orographic enhancement: windward slopes get more cloud
+                            vec4 atmoLocal = texture(u_atmo_sfc, cuv);
+                            float windSpd = length(atmoLocal.rg);
+                            float slopeLocal = texture(u_terrain, cuv).b;
+                            cd *= (1.0 + slopeLocal * windSpd * 0.3);
                         } else if (layer == 1) {
-                            // Mid cumulus: from atmo_mid cloud channel
+                            // Mid cumulus: main simulation cloud data
                             cd = texture(u_atmo_mid_layer, cuv).a;
+                            // Orographic boost: more cloud where terrain forces air up
+                            if (terrH > 0.0) cd *= 1.5;
                         } else {
-                            // High cirrus: thin wispy clouds from upper atmo variation
-                            float upperT = texture(u_terrain, cuv).b; // use slope as proxy for wind-driven cirrus
-                            cd = upperT * 0.15;
+                            // High cirrus: thin wispy
+                            float slopeProxy = texture(u_terrain, cuv).b;
+                            cd = slopeProxy * 0.12;
                         }
 
-                        // 3D noise shapes the cloud
-                        float cn = licHash(cuv * (10.0 + float(layer) * 8.0) + float(u_tick) * 0.0003 + cp.y * 30.0);
-                        cd *= (0.4 + cn * 0.8);
-                        accum += cd * cdt * 12.0;
+                        // 3D noise shapes the cloud volume
+                        float cn = licHash(cuv * (8.0 + float(layer) * 6.0) + float(u_tick) * 0.0003 + cp.y * 20.0);
+                        cd *= (0.3 + cn * 0.9);
+                        accum += cd * cdt * 10.0;
                     }
                     accum = clamp(accum, 0.0, 0.7);
-
-                    // High clouds are thinner and more transparent
-                    if (layer == 2) accum *= 0.4;
+                    if (layer == 2) accum *= 0.35; // cirrus is thin
 
                     color = mix(color, cloudCol, accum);
                 }
