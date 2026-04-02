@@ -1958,9 +1958,10 @@ void main() {
             color = mix(nightTint, color, dayFactor);
         }
 
-        // Cloud shadow on surface
-        if (cloudDensity > 0.03) {
-            color *= 1.0 - clamp(cloudDensity * 0.4, 0.0, 0.3);
+        // Cloud shadow on surface — subtle, only visible for dense clouds
+        if (cloudDensity > 0.1) {
+            float shadowStr = cloudDensity * cloudDensity * 0.3; // quadratic = light shadows
+            color *= 1.0 - clamp(shadowStr, 0.0, 0.15);
         }
 
         // Distance fog (day/night aware)
@@ -2058,15 +2059,15 @@ void main() {
                         if (layer == 0) {
                             // Low orographic cloud: hugs terrain, fills valleys
                             float h = texture(u_atmo_sfc, cuv).b;
-                            cd = max(0.0, h - 0.4) * 3.0;
-                            // Denser close to terrain surface (fog/mist effect)
-                            float proximityBoost = 1.0 / (1.0 + aboveTerrain * 20.0);
-                            cd *= (1.0 + proximityBoost * 2.0);
-                            // Orographic enhancement: windward slopes get more cloud
+                            cd = max(0.0, h - 0.6) * 2.0; // higher threshold, less cloud
+                            // Gentle proximity boost near terrain
+                            float proximityBoost = 1.0 / (1.0 + aboveTerrain * 30.0);
+                            cd *= (1.0 + proximityBoost);
+                            // Orographic enhancement (reduced)
                             vec4 atmoLocal = texture(u_atmo_sfc, cuv);
                             float windSpd = length(atmoLocal.rg);
                             float slopeLocal = texture(u_terrain, cuv).b;
-                            cd *= (1.0 + slopeLocal * windSpd * 0.3);
+                            cd *= (1.0 + slopeLocal * windSpd * 0.1);
                         } else if (layer == 1) {
                             // Mid cumulus: main simulation cloud data
                             cd = texture(u_atmo_mid_layer, cuv).a;
@@ -2081,12 +2082,17 @@ void main() {
                         // 3D noise shapes the cloud volume
                         float cn = licHash(cuv * (8.0 + float(layer) * 6.0) + float(u_tick) * 0.0003 + cp.y * 20.0);
                         cd *= (0.3 + cn * 0.9);
-                        accum += cd * cdt * 10.0;
+                        accum += cd * cdt * 5.0; // reduced accumulation rate
                     }
-                    accum = clamp(accum, 0.0, 0.7);
-                    if (layer == 2) accum *= 0.35; // cirrus is thin
+                    // Nonlinear opacity: mostly transparent, dense only at high values
+                    // pow(x, 3) makes low values nearly invisible, high values opaque
+                    accum = clamp(accum, 0.0, 1.0);
+                    float opacity = accum * accum * accum; // cubic falloff
+                    opacity = clamp(opacity, 0.0, 0.6);
+                    if (layer == 0) opacity *= 0.5;  // low clouds: subtle mist
+                    if (layer == 2) opacity *= 0.2;  // cirrus: wispy thin
 
-                    color = mix(color, cloudCol, accum);
+                    color = mix(color, cloudCol, opacity);
                 }
             }
         }
