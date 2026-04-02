@@ -1855,16 +1855,79 @@ void main() {
                     float slopeVal = texture(u_terrain, uv).b;
                     coralCol = mix(coralCol, encrustCol, clamp(slopeVal * 0.5, 0.0, 0.3));
 
-                    // Coral polyp texture at different scales
-                    float polyp1 = licHash(uv * 250.0);
-                    float polyp2 = licHash(uv * 80.0 + 3.3);
-                    coralCol *= 0.7 + 0.5 * polyp1 * 0.6 + 0.3 * polyp2;
+                    // ── Procedural coral heads (zoom-dependent) ──
+                    float coralDetail = clamp((0.3 - u_cam_dist) / 0.25, 0.0, 1.0);
 
-                    // Bleached coral: white where health is low
-                    if (reefHealth < 0.4) {
-                        vec3 bleached = vec3(0.9, 0.88, 0.82); // bone white
-                        float bleachStr = 1.0 - reefHealth / 0.4;
-                        coralCol = mix(coralCol, bleached, bleachStr * 0.7);
+                    if (coralDetail > 0.1) {
+                        // Cell-based coral head placement
+                        float coralScale = 800.0;
+                        vec2 cCellUV = uv * coralScale;
+                        vec2 cCellID = floor(cCellUV);
+                        vec2 cCellFrac = fract(cCellUV);
+
+                        float cMinDist = 10.0;
+                        float cRand = 0.0;
+                        vec2 cOffset = vec2(0.0);
+                        for (int cdy = -1; cdy <= 1; cdy++) {
+                            for (int cdx = -1; cdx <= 1; cdx++) {
+                                vec2 cn = cCellID + vec2(float(cdx), float(cdy));
+                                vec2 cPos = vec2(licHash(cn * 0.531 + 0.2), licHash(cn * 0.531 + 8.1));
+                                vec2 cd2 = cPos + vec2(float(cdx), float(cdy)) - cCellFrac;
+                                float dd = length(cd2);
+                                if (dd < cMinDist) { cMinDist = dd; cRand = licHash(cn * 0.531 + 5.5); cOffset = cd2; }
+                            }
+                        }
+
+                        float coralPresent = step(1.0 - coralCover * 1.5, cRand * 0.8);
+                        if (coralPresent > 0.5 && cMinDist < 0.45) {
+                            float headDist = cMinDist / 0.4;
+
+                            // Coral type by random: brain, branching, table, soft
+                            vec3 headCol = coralCol;
+                            if (cRand < 0.25) {
+                                // Brain coral: concentric ring pattern
+                                float rings = sin(cMinDist * 40.0 + cRand * 20.0) * 0.5 + 0.5;
+                                headCol = mix(vec3(0.6, 0.4, 0.3), vec3(0.8, 0.6, 0.4), rings);
+                            } else if (cRand < 0.5) {
+                                // Branching coral: radiating lines
+                                float brAngle = atan(cOffset.y, cOffset.x);
+                                float branches = sin(brAngle * 8.0) * 0.5 + 0.5;
+                                headCol = mix(vec3(0.7, 0.35, 0.4), vec3(0.9, 0.5, 0.45), branches);
+                            } else if (cRand < 0.75) {
+                                // Table coral: flat disc
+                                headCol = mix(vec3(0.5, 0.35, 0.25), vec3(0.65, 0.5, 0.35), headDist);
+                            } else {
+                                // Soft coral: purple/pink, fuzzy edges
+                                float fuzz = licHash(uv * 3000.0);
+                                headCol = mix(vec3(0.6, 0.3, 0.5), vec3(0.8, 0.5, 0.7), fuzz);
+                            }
+
+                            // Crown shape: center bright, edge dark
+                            headCol *= 0.6 + 0.5 * (1.0 - headDist * headDist);
+
+                            // Bleaching on individual heads
+                            if (reefHealth < 0.4) {
+                                vec3 bleached = vec3(0.92, 0.9, 0.85);
+                                headCol = mix(headCol, bleached, (1.0 - reefHealth / 0.4) * 0.8);
+                            }
+
+                            coralCol = mix(coralCol, headCol, coralDetail);
+                        } else {
+                            // Sand between coral heads
+                            float sandRipple = sin(uv.x * 1500.0 + uv.y * 800.0) * 0.05;
+                            coralCol = mix(coralCol, seabed + sandRipple, coralDetail * 0.5);
+                        }
+                    } else {
+                        // Far view: simple texture
+                        float polyp1 = licHash(uv * 250.0);
+                        float polyp2 = licHash(uv * 80.0 + 3.3);
+                        coralCol *= 0.7 + 0.5 * polyp1 * 0.6 + 0.3 * polyp2;
+                    }
+
+                    // Bleached coral (far view)
+                    if (reefHealth < 0.4 && coralDetail < 0.1) {
+                        vec3 bleached = vec3(0.9, 0.88, 0.82);
+                        coralCol = mix(coralCol, bleached, (1.0 - reefHealth / 0.4) * 0.7);
                     }
 
                     seabed = mix(seabed, coralCol, clamp(coralCover, 0.0, 0.9));
@@ -1945,6 +2008,10 @@ void main() {
             }
 
 )" R"(
+            // ── Procedural detail: zoom-dependent ────────────────
+            // closeDetail: 0 at far zoom, 1 at very close
+            float closeDetail = clamp((0.3 - u_cam_dist) / 0.25, 0.0, 1.0);
+
             // ── Detailed vegetation rendering ────────────────────
             if (floraDensity > 0.01) {
                 float canopy = floraData.b;
@@ -2000,6 +2067,95 @@ void main() {
 
                 // Mix base and highlight based on texture
                 vegColor = mix(vegColor * 0.7, highlightCol, canopyTexture * 0.5);
+
+                // ── Procedural individual trees (when zoomed close) ──
+                if (closeDetail > 0.1) {
+                    // Cell-based tree placement: each grid cell gets a tree
+                    float treeScale = 600.0; // tree spacing in UV units
+                    vec2 cellUV = uv * treeScale;
+                    vec2 cellID = floor(cellUV);
+                    vec2 cellFrac = fract(cellUV);
+
+                    // Find nearest tree center (check 3x3 neighborhood)
+                    float minDist = 10.0;
+                    vec2 nearestOffset = vec2(0.0);
+                    float nearestRand = 0.0;
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dx = -1; dx <= 1; dx++) {
+                            vec2 neighbor = cellID + vec2(float(dx), float(dy));
+                            // Jitter tree position within cell
+                            vec2 treePos = vec2(
+                                licHash(neighbor * 0.731 + 0.1),
+                                licHash(neighbor * 0.731 + 7.3)
+                            );
+                            vec2 diff = treePos + vec2(float(dx), float(dy)) - cellFrac;
+                            float d = length(diff);
+                            if (d < minDist) {
+                                minDist = d;
+                                nearestOffset = diff;
+                                nearestRand = licHash(neighbor * 0.731 + 3.7);
+                            }
+                        }
+                    }
+
+                    // Tree exists if density is high enough
+                    float treePresent = step(1.0 - floraDensity, nearestRand * 0.7);
+
+                    if (treePresent > 0.5) {
+                        float treeRadius = 0.35 + nearestRand * 0.15; // crown radius varies
+                        float trunkRadius = 0.06;
+                        float distFromCenter = minDist / treeRadius;
+
+                        if (distFromCenter < 1.0) {
+                            // Inside tree crown
+                            // Crown shape: darker at edges, lighter at center-top
+                            float crownShape = 1.0 - distFromCenter * distFromCenter;
+                            // Leaf clumps within crown
+                            float leafClump = licHash(nearestOffset * 50.0 + uv * 2000.0);
+                            float leafDetail2 = licHash(uv * 5000.0);
+
+                            // Per-tree color variation
+                            float treeHue = nearestRand * 0.2 - 0.1;
+                            vec3 treeColor = vegColor;
+                            treeColor.r += treeHue * 0.5;
+                            treeColor.g += treeHue * 0.2;
+
+                            // Crown: lighter at top, darker underneath
+                            treeColor *= 0.6 + 0.5 * crownShape;
+                            // Leaf texture
+                            treeColor *= 0.8 + 0.4 * leafClump;
+
+                            // Palm trees for strand/mangrove
+                            if (baseType < 1.5) {
+                                // Frond pattern: radial lines from center
+                                float frondAngle = atan(nearestOffset.y, nearestOffset.x);
+                                float frond = sin(frondAngle * 7.0 + nearestRand * 6.28) * 0.5 + 0.5;
+                                treeColor *= 0.7 + 0.4 * frond;
+                            }
+
+                            vegColor = mix(vegColor, treeColor, closeDetail);
+                        } else if (distFromCenter < 1.1) {
+                            // Crown edge: subtle dark outline
+                            vegColor = mix(vegColor, vegColor * 0.6, closeDetail * 0.5);
+                        }
+
+                        // Trunk visible as dark spot at center (very close zoom)
+                        if (minDist < trunkRadius && closeDetail > 0.5) {
+                            vec3 trunkCol = vec3(0.3, 0.2, 0.12); // brown bark
+                            trunkCol *= 0.8 + 0.4 * licHash(uv * 3000.0); // bark texture
+                            vegColor = mix(vegColor, trunkCol, closeDetail);
+                        }
+                    } else {
+                        // Gap between trees: show ground/understory
+                        if (closeDetail > 0.5) {
+                            vec3 groundCol = mix(color * 0.6, vec3(0.2, 0.15, 0.08), 0.3);
+                            // Fallen leaves
+                            float leafLitter = licHash(uv * 1000.0);
+                            groundCol = mix(groundCol, vec3(0.4, 0.3, 0.1), leafLitter * 0.3);
+                            vegColor = mix(vegColor, groundCol, closeDetail * 0.6);
+                        }
+                    }
+                }
 
                 // Emergent trees: occasional bright crowns poking above canopy
                 if (canopy > 0.6 && crown > 0.85) {
