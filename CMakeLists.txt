@@ -51,6 +51,7 @@ add_executable(${PROJECT_NAME}
     src/systems/lorenz.cpp src/systems/double_pendulum.cpp
     src/systems/complex_fractal.cpp src/systems/pendulum_phase_space.cpp src/systems/fractal_formula.cpp
     src/systems/island_simulator.cpp src/systems/island_layer_shaders.cpp
+    src/systems/medieval_economy.cpp src/systems/medieval_shaders.cpp
     src/sim/integrator.cpp
     src/render/trajectory_renderer.cpp src/render/gpu_renderer.cpp
     src/render/shader_compiler.cpp src/render/colormap.cpp

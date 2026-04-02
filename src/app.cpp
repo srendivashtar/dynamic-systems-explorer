@@ -3,6 +3,7 @@
 #include "systems/complex_fractal.h"
 #include "systems/pendulum_phase_space.h"
 #include "systems/island_simulator.h"
+#include "systems/medieval_economy.h"
 #include "systems/fractal_formula.h"
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -17,8 +18,9 @@ void App::init() {
     m_systems.push_back(std::make_unique<LorenzSystem>());
     m_systems.push_back(std::make_unique<PendulumPhaseSpace>());
     m_systems.push_back(std::make_unique<IslandSimulator>());
+    m_systems.push_back(std::make_unique<MedievalEconomy>());
     m_systems.push_back(std::make_unique<ComplexFractal>());
-    m_currentSystem = 3; // start on fractal
+    m_currentSystem = 4; // start on fractal
 }
 
 void App::update() {
@@ -144,6 +146,12 @@ void App::drawSystemPanel() {
     if (island) {
         ImGui::Separator();
         island->drawCustomUI();
+    }
+
+    auto* medieval = dynamic_cast<MedievalEconomy*>(m_systems[m_currentSystem].get());
+    if (medieval) {
+        ImGui::Separator();
+        medieval->drawCustomUI();
     }
 
     // Auto-generated parameter sliders
