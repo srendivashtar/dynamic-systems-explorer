@@ -118,13 +118,18 @@ private:
     float m_reefWidth = 0.1f;
     float m_bayDepth = 0.2f;
     float m_currentDir = 225.0f;
-    float m_currentSpeed = 0.5f;
-    float m_tradeWindSpeed = 5.0f;
-    float m_solarIntensity = 1.0f;
-    float m_evapRate = 1.0f;
-    float m_oceanFriction = 0.02f;
-    float m_atmoFriction = 0.05f;
-    float m_precipThreshold = 0.7f;
+    float m_currentSpeed = 1.5f;    // strong default current
+    float m_tradeWindSpeed = 7.0f;  // stronger default wind
+    float m_solarIntensity = 1.5f;  // visible diurnal cycle
+    float m_evapRate = 2.0f;        // enough evaporation for rain
+    float m_oceanFriction = 0.01f;  // lower friction = more dynamic
+    float m_atmoFriction = 0.03f;
+    float m_precipThreshold = 0.5f; // low enough for regular rain
+
+    // Pre-seeding
+    int m_preseedTicks = 10000;
+    int m_preseedProgress = 0;
+    bool m_preseeding = false;
 
     // Layers
     std::array<SimulationLayer, NUM_LAYERS> m_layers;

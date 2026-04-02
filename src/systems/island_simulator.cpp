@@ -170,20 +170,22 @@ void IslandSimulator::rebuildParams() {
         "How deeply bays indent the coastline. Higher values create more irregular coasts."});
     m_params.push_back({"current_dir", 0, 360, 225, (double)m_currentDir,
         "Direction the ocean current comes FROM (degrees). 0=N, 90=E, 180=S, 270=W."});
-    m_params.push_back({"current_speed", 0.0, 2.0, 0.5, (double)m_currentSpeed,
-        "Background ocean current speed (m/s). Creates steady flow around the island."});
-    m_params.push_back({"trade_wind", 0.0, 15.0, 5.0, (double)m_tradeWindSpeed,
-        "Trade wind speed (m/s). Drives surface ocean currents and moisture transport. Higher = stronger weather."});
-    m_params.push_back({"solar_intensity", 0.0, 3.0, 1.0, (double)m_solarIntensity,
-        "Solar heating multiplier. 0=permanent night, 1=normal, 3=extreme heating. Drives diurnal cycle strength."});
-    m_params.push_back({"evap_rate", 0.0, 5.0, 1.0, (double)m_evapRate,
-        "Evaporation rate multiplier. Higher = more moisture from ocean, more rain, faster weather."});
-    m_params.push_back({"ocean_friction", 0.001, 0.1, 0.02, (double)m_oceanFriction,
-        "Ocean current friction. Lower = faster currents, more turbulence. Higher = calmer ocean."});
-    m_params.push_back({"atmo_friction", 0.01, 0.2, 0.05, (double)m_atmoFriction,
-        "Atmosphere friction. Lower = wind persists longer, more dynamic. Higher = wind damps quickly."});
-    m_params.push_back({"precip_threshold", 0.3, 1.0, 0.7, (double)m_precipThreshold,
-        "Humidity level that triggers rain. Lower = rain everywhere, higher = only over mountains."});
+    m_params.push_back({"current_speed", 0.0, 3.0, 1.5, (double)m_currentSpeed,
+        "Background ocean current speed (m/s). Strong currents bring nutrients and create wake patterns."});
+    m_params.push_back({"trade_wind", 0.0, 15.0, 7.0, (double)m_tradeWindSpeed,
+        "Trade wind speed (m/s). Drives surface currents, evaporation, orographic rain."});
+    m_params.push_back({"solar_intensity", 0.0, 3.0, 1.5, (double)m_solarIntensity,
+        "Solar heating multiplier. Drives diurnal cycle, land-sea breeze, convective rain."});
+    m_params.push_back({"evap_rate", 0.0, 5.0, 2.0, (double)m_evapRate,
+        "Evaporation rate multiplier. Higher = more moisture, more rain, faster ecology."});
+    m_params.push_back({"ocean_friction", 0.001, 0.1, 0.01, (double)m_oceanFriction,
+        "Ocean current friction. Lower = faster currents, more turbulence."});
+    m_params.push_back({"atmo_friction", 0.01, 0.2, 0.03, (double)m_atmoFriction,
+        "Atmosphere friction. Lower = more dynamic weather patterns."});
+    m_params.push_back({"precip_threshold", 0.3, 1.0, 0.5, (double)m_precipThreshold,
+        "Humidity threshold for rain. 0.5 = regular tropical rain."});
+    m_params.push_back({"preseed_ticks", 1000, 50000, 10000, (double)m_preseedTicks,
+        "Number of ticks to pre-simulate after terrain generation. 10000 = ~7 simulated days."});
     m_params.push_back({"ticks_per_frame", 1, 100, 1, (double)m_ticksPerFrame,
         "Simulation speed. Each tick = 60 seconds of simulated time."});
 }
@@ -207,6 +209,7 @@ void IslandSimulator::setParam(const std::string& name, double value) {
     else if (name == "ocean_friction") { m_oceanFriction = (float)value; }
     else if (name == "atmo_friction") { m_atmoFriction = (float)value; }
     else if (name == "precip_threshold") { m_precipThreshold = (float)value; }
+    else if (name == "preseed_ticks") { m_preseedTicks = (int)value; }
 }
 
 void IslandSimulator::reset() {
@@ -631,6 +634,33 @@ void IslandSimulator::dispatchCompute(int w, int h) {
                                 GL_RGBA, GL_FLOAT, zeros.data());
             }
         }
+        // Start pre-seeding
+        m_preseeding = true;
+        m_preseedProgress = 0;
+    }
+
+    // Pre-seeding: run many ticks without visualization, batched per frame
+    if (m_preseeding) {
+        // Run 500 ticks per frame during preseed (fast, no compositing overhead)
+        int batchSize = 500;
+        int remaining = m_preseedTicks - m_preseedProgress;
+        int toRun = std::min(batchSize, remaining);
+        for (int t = 0; t < toRun; t++) {
+            for (auto& layer : m_layers) {
+                if (layer.active && (m_tick % layer.tick_interval == 0)) {
+                    dispatchLayer(layer);
+                }
+            }
+            m_tick++;
+        }
+        m_preseedProgress += toRun;
+        if (m_preseedProgress >= m_preseedTicks) {
+            m_preseeding = false;
+            m_playing = false; // pause after preseed so user can explore
+        }
+        // Still composite so user sees progress
+        compositeDisplay(w, h);
+        return;
     }
 
     // Advance simulation
@@ -713,20 +743,39 @@ void IslandSimulator::drawCustomUI() {
 
     // Simulation controls
     if (ImGui::CollapsingHeader("Simulation", ImGuiTreeNodeFlags_DefaultOpen)) {
-        if (ImGui::Button(m_playing ? "Pause" : "Play")) {
-            m_playing = !m_playing;
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Step")) {
-            // Single tick
-            for (auto& layer : m_layers) {
-                if (layer.active && (m_tick % layer.tick_interval == 0)) {
-                    dispatchLayer(layer);
-                }
+        // Pre-seed progress
+        if (m_preseeding) {
+            float pct = (float)m_preseedProgress / (float)m_preseedTicks;
+            char buf[64];
+            snprintf(buf, sizeof(buf), "Pre-seeding: %d/%d (%.0f%%)", m_preseedProgress, m_preseedTicks, pct * 100);
+            ImGui::ProgressBar(pct, ImVec2(-1, 0), buf);
+            float simDays = m_tick * m_physDt / 86400.0f;
+            ImGui::Text("Simulated: %.1f days", simDays);
+        } else {
+            if (ImGui::Button(m_playing ? "Pause" : "Play")) {
+                m_playing = !m_playing;
             }
-            m_tick++;
+            ImGui::SameLine();
+            if (ImGui::Button("Step")) {
+                for (auto& layer : m_layers) {
+                    if (layer.active && (m_tick % layer.tick_interval == 0)) {
+                        dispatchLayer(layer);
+                    }
+                }
+                m_tick++;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Pre-seed")) {
+                m_preseeding = true;
+                m_preseedProgress = 0;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Run %d ticks without display to develop ecosystems.\nTakes a few seconds.", m_preseedTicks);
+            }
+
+            float simDays = m_tick * m_physDt / 86400.0f;
+            ImGui::Text("Tick: %d (%.1f days simulated)", m_tick, simDays);
         }
-        ImGui::Text("Tick: %d (%.1f min simulated)", m_tick, m_tick * m_physDt / 60.0f);
 
         // Colormap
         if (ImGui::BeginCombo("Colormap", m_colormap.name(m_colormap.selected()))) {
