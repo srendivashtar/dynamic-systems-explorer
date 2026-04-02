@@ -67,6 +67,8 @@ enum class MedDisplayMode : int {
     LandUseView,
     PopulationView,
     WeatherView,
+    TradeFlowView,
+    WealthView,
     COUNT
 };
 
@@ -75,7 +77,9 @@ static const char* MED_DISPLAY_MODE_NAMES[] = {
     "Food Production",
     "Land Use",
     "Population",
-    "Weather"
+    "Weather",
+    "Trade Flow",
+    "Wealth"
 };
 
 // ── Medieval Economy Simulator ───────────────────────────────
@@ -163,6 +167,22 @@ private:
 
     // ── CPU state: economic simulation ──
     void economicTick();
+    void marketPriceDiscovery();
+    void villageToMarketTrade();
+    void interMarketTrade();
+    void coastalRiverTrade();
+    void fullConsumption();
+    void populationModel();
+
+    // ── Trade flow tracking (for visualization) ──
+    // Per road segment: net trade volume this tick (source→dest direction positive)
+    // Indexed by settlement pair (same ordering as road upload)
+    struct TradeFlow {
+        int srcIdx, dstIdx;
+        float volume;       // total goods volume moved this tick
+        float direction;    // +1 = src→dst, -1 = dst→src
+    };
+    std::vector<TradeFlow> m_tradeFlows;
 
     // ── Simulation clock ──
     int m_tick = 0;

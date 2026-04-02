@@ -17,12 +17,27 @@ static const float BASE_PRICES[NUM_COMMODITIES] = {
     1.5f,   // Timber
     5.0f,   // Iron
     4.0f,   // Cloth
-    6.0f,   // Tools
+    8.0f,   // Tools
     2.0f,   // Stone
     1.2f,   // Fish
     1.0f,   // Ale
     10.0f   // Luxury
 };
+
+// Consumption rates per household per day
+static constexpr float WHEAT_CONSUME   = 0.05f;
+static constexpr float BARLEY_CONSUME  = 0.02f;
+static constexpr float MEAT_CONSUME    = 0.01f;
+static constexpr float FISH_CONSUME    = 0.01f;
+static constexpr float CLOTH_CONSUME   = 0.001f;
+static constexpr float TOOLS_DECAY     = 0.0005f;
+static constexpr float ALE_CONSUME     = 0.005f;
+static constexpr float TIMBER_CONSUME  = 0.002f;
+
+// Population caps by type
+static constexpr int POP_CAP_VILLAGE = 80;
+static constexpr int POP_CAP_MARKET  = 500;
+static constexpr int POP_CAP_CITY    = 2000;
 
 // ── Constructor / Destructor ────────────────────────────────────
 
@@ -793,7 +808,7 @@ void MedievalEconomy::compositeDisplay(int w, int h) {
         settlementData[s * 4 + 2] = (float)m_settlements[s].type;
         settlementData[s * 4 + 3] = (float)m_settlements[s].population;
     }
-    GLint setLoc = glGetUniformLocation(m_compositeProgram, "u_settlements");
+    GLint setLoc = glGetUniformLocation(m_compositeProgram, "u_settlement_pos");
     if (setLoc >= 0) {
         glUniform4fv(setLoc, maxSettlements, settlementData.data());
     }
@@ -816,9 +831,55 @@ void MedievalEconomy::compositeDisplay(int w, int h) {
         }
     }
     glUniform1i(glGetUniformLocation(m_compositeProgram, "u_road_count"), roadCount);
-    GLint roadLoc = glGetUniformLocation(m_compositeProgram, "u_roads");
+    GLint roadLoc = glGetUniformLocation(m_compositeProgram, "u_road_seg");
     if (roadLoc >= 0 && roadCount > 0) {
         glUniform4fv(roadLoc, roadCount, roadData.data());
+    }
+
+    // Upload trade flow data for trade flow visualization (up to 256 flows)
+    // Each flow: xy=start UV, zw=end UV in one vec4, and volume+direction in another
+    int maxFlows = std::min((int)m_tradeFlows.size(), 256);
+    glUniform1i(glGetUniformLocation(m_compositeProgram, "u_trade_count"), maxFlows);
+
+    if (maxFlows > 0) {
+        std::vector<float> tradeSegData(maxFlows * 4, 0.0f);
+        std::vector<float> tradeInfoData(maxFlows * 4, 0.0f);
+        for (int t = 0; t < maxFlows; t++) {
+            const auto& tf = m_tradeFlows[t];
+            if (tf.srcIdx >= 0 && tf.srcIdx < (int)m_settlements.size() &&
+                tf.dstIdx >= 0 && tf.dstIdx < (int)m_settlements.size()) {
+                tradeSegData[t * 4 + 0] = m_settlements[tf.srcIdx].pos.x;
+                tradeSegData[t * 4 + 1] = m_settlements[tf.srcIdx].pos.y;
+                tradeSegData[t * 4 + 2] = m_settlements[tf.dstIdx].pos.x;
+                tradeSegData[t * 4 + 3] = m_settlements[tf.dstIdx].pos.y;
+                tradeInfoData[t * 4 + 0] = tf.volume;
+                tradeInfoData[t * 4 + 1] = tf.direction;
+                tradeInfoData[t * 4 + 2] = 0.0f;
+                tradeInfoData[t * 4 + 3] = 0.0f;
+            }
+        }
+        GLint tradeLoc = glGetUniformLocation(m_compositeProgram, "u_trade_seg");
+        if (tradeLoc >= 0) {
+            glUniform4fv(tradeLoc, maxFlows, tradeSegData.data());
+        }
+        GLint tradeInfoLoc = glGetUniformLocation(m_compositeProgram, "u_trade_info");
+        if (tradeInfoLoc >= 0) {
+            glUniform4fv(tradeInfoLoc, maxFlows, tradeInfoData.data());
+        }
+    }
+
+    // Upload settlement wealth data for wealth visualization
+    // Pack as vec4: xy=position, z=money, w=0
+    std::vector<float> wealthData(maxSettlements * 4, 0.0f);
+    for (int s = 0; s < maxSettlements; s++) {
+        wealthData[s * 4 + 0] = m_settlements[s].pos.x;
+        wealthData[s * 4 + 1] = m_settlements[s].pos.y;
+        wealthData[s * 4 + 2] = m_settlements[s].money;
+        wealthData[s * 4 + 3] = 0.0f;
+    }
+    GLint wealthLoc = glGetUniformLocation(m_compositeProgram, "u_settlement_wealth");
+    if (wealthLoc >= 0) {
+        glUniform4fv(wealthLoc, maxSettlements, wealthData.data());
     }
 
     glDispatchCompute((w + 15) / 16, (h + 15) / 16, 1);
@@ -978,7 +1039,7 @@ void MedievalEconomy::economicTick() {
     if (m_settlements.empty()) return;
 
     // Read back agriculture and weather textures for yield estimation
-    // (Only do this every 10 ticks to avoid GPU→CPU stalls)
+    // (Only do this every 10 ticks to avoid GPU->CPU stalls)
     static int lastReadTick = -10;
     static std::vector<float> agriData;
     static std::vector<float> weatherData;
@@ -996,12 +1057,11 @@ void MedievalEconomy::economicTick() {
         glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, weatherData.data());
     }
 
-    // For each settlement: estimate food production and consumption
+    // ── Production phase: for each settlement, accumulate goods from surroundings ──
     for (auto& s : m_settlements) {
-        // Estimate food from surrounding fertile area
         int sx = (int)(s.pos.x * m_gridRes);
         int sy = (int)(s.pos.y * m_gridRes);
-        int radius = 5 + s.type * 2; // larger settlements farm wider area
+        int radius = 5 + s.type * 2;
 
         float foodProduced = 0.0f;
         float weatherQuality = 0.0f;
@@ -1014,16 +1074,13 @@ void MedievalEconomy::economicTick() {
                 int idx = (py * m_gridRes + px) * 4;
 
                 if (!agriData.empty() && idx + 3 < (int)agriData.size()) {
-                    // Agriculture: R=crop_type, G=growth, B=yield, A=labour
-                    float yield = agriData[idx + 2]; // yield estimate
+                    float yield = agriData[idx + 2];
                     foodProduced += yield;
                 }
 
                 if (!weatherData.empty() && idx + 3 < (int)weatherData.size()) {
-                    // Weather: R=temperature, G=rainfall
                     float temp = weatherData[idx + 0];
                     float rain = weatherData[idx + 1];
-                    // Quality factor: best at 15-20C with moderate rain
                     float tempFactor = std::max(0.0f, 1.0f - std::abs(temp - 17.0f) / 20.0f);
                     float rainFactor = std::max(0.0f, std::min(1.0f, rain / 3.0f));
                     weatherQuality += tempFactor * rainFactor;
@@ -1035,77 +1092,442 @@ void MedievalEconomy::economicTick() {
         if (cellCount > 0) {
             weatherQuality /= cellCount;
         } else {
-            weatherQuality = 0.5f; // default moderate quality
+            weatherQuality = 0.5f;
         }
 
-        // Scale food by weather quality and farming skill
         float effectiveFood = foodProduced * (0.5f + weatherQuality * 0.5f)
                               * (0.5f + s.skills[0] * 0.5f);
 
-        // Add fishing bonus for ports
+        // Fishing bonus for ports
         if (s.isCoastalPort || s.isRiverPort) {
-            effectiveFood += s.population * 0.05f; // fishing supplement
+            s.goods[(int)Commodity::Fish] += s.population * 0.05f;
         }
 
-        // Store wheat (primary food crop)
-        s.goods[(int)Commodity::Wheat] += effectiveFood * 0.1f; // daily portion
+        // Distribute food production across grains
+        s.goods[(int)Commodity::Wheat] += effectiveFood * 0.06f;
+        s.goods[(int)Commodity::Barley] += effectiveFood * 0.03f;
+    }
 
-        // Consumption: food_need = population * 0.1 units per household per day
-        float foodNeed = s.population * 0.1f;
-        float foodAvailable = s.goods[(int)Commodity::Wheat]
-                            + s.goods[(int)Commodity::Meat] * 2.0f
-                            + s.goods[(int)Commodity::Fish] * 1.5f
-                            + s.goods[(int)Commodity::Barley] * 0.5f;
+    // ── Phase 2 economic phases ──
+    // Clear trade flows for this tick
+    m_tradeFlows.clear();
 
-        if (foodAvailable >= foodNeed) {
-            // Consume food (starting with wheat, then others)
-            float toConsume = foodNeed;
-            // Consume wheat first
-            float wheatConsume = std::min(s.goods[(int)Commodity::Wheat], toConsume);
-            s.goods[(int)Commodity::Wheat] -= wheatConsume;
-            toConsume -= wheatConsume;
-            // Then barley
-            if (toConsume > 0.0f) {
-                float barleyConsume = std::min(s.goods[(int)Commodity::Barley], toConsume * 2.0f);
-                s.goods[(int)Commodity::Barley] -= barleyConsume;
-                toConsume -= barleyConsume * 0.5f;
-            }
-            // Then fish
-            if (toConsume > 0.0f) {
-                float fishConsume = std::min(s.goods[(int)Commodity::Fish], toConsume / 1.5f);
-                s.goods[(int)Commodity::Fish] -= fishConsume;
-                toConsume -= fishConsume * 1.5f;
-            }
-            // Then meat
-            if (toConsume > 0.0f) {
-                float meatConsume = std::min(s.goods[(int)Commodity::Meat], toConsume / 2.0f);
-                s.goods[(int)Commodity::Meat] -= meatConsume;
-            }
+    // 1. Market price discovery
+    marketPriceDiscovery();
 
-            // Population grows with surplus
-            float surplus = foodAvailable / foodNeed - 1.0f;
-            float growthRate = 0.0001f; // very slow natural growth
-            s.population += (int)(growthRate * s.population * surplus);
-            // Clamp growth
-            s.population = std::min(s.population,
-                s.type == 2 ? 5000 : (s.type == 1 ? 500 : 200));
-        } else {
-            // Consume what's available
-            s.goods[(int)Commodity::Wheat] = 0.0f;
-            s.goods[(int)Commodity::Barley] = std::max(0.0f, s.goods[(int)Commodity::Barley] - foodNeed * 0.1f);
-            s.goods[(int)Commodity::Fish] = std::max(0.0f, s.goods[(int)Commodity::Fish] - foodNeed * 0.05f);
-            s.goods[(int)Commodity::Meat] = std::max(0.0f, s.goods[(int)Commodity::Meat] - foodNeed * 0.05f);
+    // 2. Village-to-market trade
+    villageToMarketTrade();
 
-            // Population declines with shortage
-            float hunger = 1.0f - foodAvailable / std::max(foodNeed, 0.001f);
-            int deaths = (int)(hunger * 0.01f * s.population);
-            s.population = std::max(1, s.population - deaths);
-        }
+    // 3. Inter-market trade
+    interMarketTrade();
 
-        // Prevent goods from going negative
+    // 4. Coastal/river trade
+    coastalRiverTrade();
+
+    // 5. Full consumption model
+    fullConsumption();
+
+    // 6. Population model
+    populationModel();
+
+    // Prevent goods from going negative
+    for (auto& s : m_settlements) {
         for (int g = 0; g < NUM_COMMODITIES; g++) {
             s.goods[g] = std::max(0.0f, s.goods[g]);
         }
+    }
+}
+
+// ── 1. Market Price Discovery ──────────────────────────────────────
+
+void MedievalEconomy::marketPriceDiscovery() {
+    for (auto& s : m_settlements) {
+        // Only market towns and above run price discovery
+        if (s.type < 1) continue;
+
+        for (int g = 0; g < NUM_COMMODITIES; g++) {
+            // Supply = stored quantity (incoming from villages added during trade)
+            float supply = s.goods[g];
+
+            // Demand = population * consumption rate (use food rates for food, etc.)
+            float consumptionRate = 0.01f; // default
+            switch (g) {
+                case (int)Commodity::Wheat:  consumptionRate = WHEAT_CONSUME; break;
+                case (int)Commodity::Barley: consumptionRate = BARLEY_CONSUME; break;
+                case (int)Commodity::Meat:   consumptionRate = MEAT_CONSUME; break;
+                case (int)Commodity::Fish:   consumptionRate = FISH_CONSUME; break;
+                case (int)Commodity::Cloth:  consumptionRate = CLOTH_CONSUME; break;
+                case (int)Commodity::Tools:  consumptionRate = TOOLS_DECAY; break;
+                case (int)Commodity::Ale:    consumptionRate = ALE_CONSUME; break;
+                case (int)Commodity::Timber: consumptionRate = TIMBER_CONSUME; break;
+                default: consumptionRate = 0.005f; break;
+            }
+
+            float demand = s.population * consumptionRate;
+
+            // Price = base_price * sqrt(demand / max(supply, 0.1))
+            float ratio = demand / std::max(supply, 0.1f);
+            float price = BASE_PRICES[g] * std::sqrt(ratio);
+
+            // Clamp to [base*0.2, base*5.0]
+            float lo = BASE_PRICES[g] * 0.2f;
+            float hi = BASE_PRICES[g] * 5.0f;
+            price = std::max(lo, std::min(hi, price));
+
+            s.prices[g] = price;
+        }
+    }
+
+    // Villages inherit prices from nearest market (approximation)
+    for (auto& s : m_settlements) {
+        if (s.type != 0) continue;
+        // Find nearest connected market
+        int nearestMarket = -1;
+        float nearestDist = 1e9f;
+        for (size_t c = 0; c < s.connections.size(); c++) {
+            int ci = s.connections[c];
+            if (ci >= 0 && ci < (int)m_settlements.size() && m_settlements[ci].type >= 1) {
+                float d = glm::length(s.pos - m_settlements[ci].pos);
+                if (d < nearestDist) {
+                    nearestDist = d;
+                    nearestMarket = ci;
+                }
+            }
+        }
+        if (nearestMarket >= 0) {
+            for (int g = 0; g < NUM_COMMODITIES; g++) {
+                s.prices[g] = m_settlements[nearestMarket].prices[g];
+            }
+        }
+    }
+}
+
+// ── 2. Village-to-Market Trade ─────────────────────────────────────
+
+void MedievalEconomy::villageToMarketTrade() {
+    for (size_t vi = 0; vi < m_settlements.size(); vi++) {
+        auto& village = m_settlements[vi];
+        if (village.type != 0) continue; // only villages sell to markets
+
+        // Find nearest connected market
+        int nearestMarket = -1;
+        float nearestDist = 1e9f;
+        for (size_t c = 0; c < village.connections.size(); c++) {
+            int ci = village.connections[c];
+            if (ci >= 0 && ci < (int)m_settlements.size() && m_settlements[ci].type >= 1) {
+                float d = glm::length(village.pos - m_settlements[ci].pos);
+                if (d < nearestDist) {
+                    nearestDist = d;
+                    nearestMarket = ci;
+                }
+            }
+        }
+        if (nearestMarket < 0) continue;
+
+        auto& market = m_settlements[nearestMarket];
+
+        float totalTradeVolume = 0.0f;
+
+        for (int g = 0; g < NUM_COMMODITIES; g++) {
+            // Consumption rate for this good
+            float consumptionRate = 0.01f;
+            switch (g) {
+                case (int)Commodity::Wheat:  consumptionRate = WHEAT_CONSUME; break;
+                case (int)Commodity::Barley: consumptionRate = BARLEY_CONSUME; break;
+                case (int)Commodity::Meat:   consumptionRate = MEAT_CONSUME; break;
+                case (int)Commodity::Fish:   consumptionRate = FISH_CONSUME; break;
+                case (int)Commodity::Cloth:  consumptionRate = CLOTH_CONSUME; break;
+                case (int)Commodity::Tools:  consumptionRate = TOOLS_DECAY; break;
+                case (int)Commodity::Ale:    consumptionRate = ALE_CONSUME; break;
+                case (int)Commodity::Timber: consumptionRate = TIMBER_CONSUME; break;
+                default: consumptionRate = 0.005f; break;
+            }
+
+            float ownConsumption = village.population * consumptionRate;
+            float surplus = village.goods[g] - ownConsumption * 2.0f;
+
+            if (surplus > 0.0f) {
+                float sellAmount = surplus * 0.5f;
+                // Village gets money = quantity * market_price * 0.8 (transport cost)
+                float revenue = sellAmount * market.prices[g] * 0.8f;
+
+                village.goods[g] -= sellAmount;
+                village.money += revenue;
+                market.goods[g] += sellAmount;
+
+                totalTradeVolume += sellAmount;
+            }
+        }
+
+        // Record trade flow for visualization
+        if (totalTradeVolume > 0.01f) {
+            TradeFlow tf;
+            tf.srcIdx = (int)vi;
+            tf.dstIdx = nearestMarket;
+            tf.volume = totalTradeVolume;
+            tf.direction = 1.0f; // village -> market
+            m_tradeFlows.push_back(tf);
+        }
+    }
+}
+
+// ── 3. Inter-Market Trade ──────────────────────────────────────────
+
+void MedievalEconomy::interMarketTrade() {
+    int n = (int)m_settlements.size();
+
+    for (int si = 0; si < n; si++) {
+        auto& source = m_settlements[si];
+        if (source.type < 1) continue; // only market towns and above
+
+        for (size_t ci = 0; ci < source.connections.size(); ci++) {
+            int di = source.connections[ci];
+            if (di <= si) continue; // process each pair once (lower index is source)
+            if (di >= n) continue;
+
+            auto& dest = m_settlements[di];
+            if (dest.type < 1) continue; // destination must also be a market
+
+            float distance = glm::length(source.pos - dest.pos);
+            float roadQual = (ci < source.roadQuality.size()) ? source.roadQuality[ci] : 0.2f;
+            float transportCost = distance / (roadQual + 0.1f) * 0.5f;
+            float roadCapacity = 10.0f * (roadQual + 0.1f);
+
+            float totalVolume = 0.0f;
+            float netDirection = 0.0f; // positive = source->dest
+
+            for (int g = 0; g < NUM_COMMODITIES; g++) {
+                // Try source -> dest
+                float priceDiffSD = dest.prices[g] - source.prices[g] - transportCost;
+                if (priceDiffSD > 0.0f) {
+                    float volume = std::min(source.goods[g] * 0.1f, roadCapacity);
+                    if (volume > 0.01f) {
+                        source.goods[g] -= volume;
+                        dest.goods[g] += volume;
+                        float profit = volume * priceDiffSD;
+                        source.money += profit * 0.5f; // merchant profit to source
+                        totalVolume += volume;
+                        netDirection += volume;
+                    }
+                }
+                // Try dest -> source
+                float priceDiffDS = source.prices[g] - dest.prices[g] - transportCost;
+                if (priceDiffDS > 0.0f) {
+                    float volume = std::min(dest.goods[g] * 0.1f, roadCapacity);
+                    if (volume > 0.01f) {
+                        dest.goods[g] -= volume;
+                        source.goods[g] += volume;
+                        float profit = volume * priceDiffDS;
+                        dest.money += profit * 0.5f;
+                        totalVolume += volume;
+                        netDirection -= volume;
+                    }
+                }
+            }
+
+            if (totalVolume > 0.01f) {
+                TradeFlow tf;
+                tf.srcIdx = si;
+                tf.dstIdx = di;
+                tf.volume = totalVolume;
+                tf.direction = (netDirection >= 0.0f) ? 1.0f : -1.0f;
+                m_tradeFlows.push_back(tf);
+            }
+        }
+    }
+}
+
+// ── 4. Coastal/River Trade ─────────────────────────────────────────
+
+void MedievalEconomy::coastalRiverTrade() {
+    int n = (int)m_settlements.size();
+
+    // Build list of port settlements
+    std::vector<int> coastalPorts, riverPorts;
+    for (int i = 0; i < n; i++) {
+        if (m_settlements[i].isCoastalPort) coastalPorts.push_back(i);
+        if (m_settlements[i].isRiverPort) riverPorts.push_back(i);
+    }
+
+    // Helper lambda for water trade between two settlements
+    auto doWaterTrade = [&](int si, int di, float capacityMult, float costMult) {
+        auto& source = m_settlements[si];
+        auto& dest = m_settlements[di];
+        float distance = glm::length(source.pos - dest.pos);
+        float transportCost = distance * costMult * 0.5f;
+        float capacity = 10.0f * capacityMult;
+
+        float totalVolume = 0.0f;
+        float netDirection = 0.0f;
+
+        for (int g = 0; g < NUM_COMMODITIES; g++) {
+            float priceDiffSD = dest.prices[g] - source.prices[g] - transportCost;
+            if (priceDiffSD > 0.0f) {
+                float volume = std::min(source.goods[g] * 0.1f, capacity);
+                if (volume > 0.01f) {
+                    source.goods[g] -= volume;
+                    dest.goods[g] += volume;
+                    float profit = volume * priceDiffSD;
+                    source.money += profit * 0.5f;
+                    totalVolume += volume;
+                    netDirection += volume;
+                }
+            }
+            float priceDiffDS = source.prices[g] - dest.prices[g] - transportCost;
+            if (priceDiffDS > 0.0f) {
+                float volume = std::min(dest.goods[g] * 0.1f, capacity);
+                if (volume > 0.01f) {
+                    dest.goods[g] -= volume;
+                    source.goods[g] += volume;
+                    float profit = volume * priceDiffDS;
+                    dest.money += profit * 0.5f;
+                    totalVolume += volume;
+                    netDirection -= volume;
+                }
+            }
+        }
+
+        if (totalVolume > 0.01f) {
+            TradeFlow tf;
+            tf.srcIdx = si;
+            tf.dstIdx = di;
+            tf.volume = totalVolume;
+            tf.direction = (netDirection >= 0.0f) ? 1.0f : -1.0f;
+            m_tradeFlows.push_back(tf);
+        }
+    };
+
+    // Coastal trade: between coastal ports (10x capacity, 0.2x cost)
+    for (size_t i = 0; i < coastalPorts.size(); i++) {
+        for (size_t j = i + 1; j < coastalPorts.size(); j++) {
+            float dist = glm::length(m_settlements[coastalPorts[i]].pos -
+                                     m_settlements[coastalPorts[j]].pos);
+            // Only trade with ports within reasonable distance
+            if (dist < 0.4f) {
+                doWaterTrade(coastalPorts[i], coastalPorts[j], 10.0f, 0.2f);
+            }
+        }
+    }
+
+    // River trade: between river ports (3x capacity, 0.3x cost)
+    for (size_t i = 0; i < riverPorts.size(); i++) {
+        for (size_t j = i + 1; j < riverPorts.size(); j++) {
+            float dist = glm::length(m_settlements[riverPorts[i]].pos -
+                                     m_settlements[riverPorts[j]].pos);
+            // Only trade with nearby river ports
+            if (dist < 0.2f) {
+                doWaterTrade(riverPorts[i], riverPorts[j], 3.0f, 0.3f);
+            }
+        }
+    }
+}
+
+// ── 5. Full Consumption Model ──────────────────────────────────────
+
+void MedievalEconomy::fullConsumption() {
+    // Read average temperature for timber/fuel calculation
+    // Use a simple seasonal estimate based on day of year
+    float dayRad = 2.0f * 3.14159265f * (float)m_dayOfYear / 365.0f - 1.5707963f;
+    float avgTemperature = 10.0f + 8.0f * std::sin(dayRad);
+
+    for (auto& s : m_settlements) {
+        float pop = (float)s.population;
+
+        // ── Food consumption ──
+        float wheatNeed  = pop * WHEAT_CONSUME;
+        float barleyNeed = pop * BARLEY_CONSUME;
+        float meatNeed   = pop * MEAT_CONSUME;
+        float fishNeed   = pop * FISH_CONSUME;
+
+        s.goods[(int)Commodity::Wheat]  -= std::min(s.goods[(int)Commodity::Wheat], wheatNeed);
+        s.goods[(int)Commodity::Barley] -= std::min(s.goods[(int)Commodity::Barley], barleyNeed);
+        s.goods[(int)Commodity::Meat]   -= std::min(s.goods[(int)Commodity::Meat], meatNeed);
+        s.goods[(int)Commodity::Fish]   -= std::min(s.goods[(int)Commodity::Fish], fishNeed);
+
+        // ── Clothing ──
+        float clothNeed = pop * CLOTH_CONSUME;
+        s.goods[(int)Commodity::Cloth] -= std::min(s.goods[(int)Commodity::Cloth], clothNeed);
+
+        // ── Tool decay ──
+        float toolDecay = pop * TOOLS_DECAY;
+        s.goods[(int)Commodity::Tools] -= std::min(s.goods[(int)Commodity::Tools], toolDecay);
+
+        // ── Ale (morale boost if available) ──
+        float aleNeed = pop * ALE_CONSUME;
+        float aleConsumed = std::min(s.goods[(int)Commodity::Ale], aleNeed);
+        s.goods[(int)Commodity::Ale] -= aleConsumed;
+
+        // ── Timber (fuel, higher in winter) ──
+        float winterMult = std::max(1.0f, (5.0f - avgTemperature) / 5.0f);
+        float timberNeed = pop * TIMBER_CONSUME * winterMult;
+        s.goods[(int)Commodity::Timber] -= std::min(s.goods[(int)Commodity::Timber], timberNeed);
+    }
+}
+
+// ── 6. Population Model Enhancement ───────────────────────────────
+
+void MedievalEconomy::populationModel() {
+    for (size_t si = 0; si < m_settlements.size(); si++) {
+        auto& s = m_settlements[si];
+
+        // Calculate food ratio
+        float foodNeed = s.population * (WHEAT_CONSUME + BARLEY_CONSUME + MEAT_CONSUME + FISH_CONSUME);
+        float foodAvail = s.goods[(int)Commodity::Wheat]
+                        + s.goods[(int)Commodity::Barley]
+                        + s.goods[(int)Commodity::Meat]
+                        + s.goods[(int)Commodity::Fish];
+        float foodRatio = (foodNeed > 0.001f) ? foodAvail / foodNeed : 1.0f;
+        foodRatio = std::max(0.0f, std::min(5.0f, foodRatio)); // clamp sanity
+
+        // Growth: if food_ratio > 1.2 AND money > 0
+        if (foodRatio > 1.2f && s.money > 0.0f) {
+            float growth = 0.0001f * s.population * (foodRatio - 1.0f);
+            s.population += (int)growth;
+        }
+
+        // Decline: if food_ratio < 0.8
+        if (foodRatio < 0.8f) {
+            float decline = 0.0005f * s.population * (1.0f - foodRatio);
+            s.population -= (int)std::max(1.0f, decline);
+        }
+
+        // Migration: 1% of population per month moves toward better food_ratio
+        // (Run monthly, approximated as every 30 ticks)
+        if (m_tick % 30 == 0) {
+            // Find nearest connected settlement with better food ratio
+            int bestNeighbor = -1;
+            float bestRatio = foodRatio;
+
+            for (int ci : s.connections) {
+                if (ci < 0 || ci >= (int)m_settlements.size()) continue;
+                auto& neighbor = m_settlements[ci];
+                float nFoodNeed = neighbor.population * (WHEAT_CONSUME + BARLEY_CONSUME + MEAT_CONSUME + FISH_CONSUME);
+                float nFoodAvail = neighbor.goods[(int)Commodity::Wheat]
+                                 + neighbor.goods[(int)Commodity::Barley]
+                                 + neighbor.goods[(int)Commodity::Meat]
+                                 + neighbor.goods[(int)Commodity::Fish];
+                float nRatio = (nFoodNeed > 0.001f) ? nFoodAvail / nFoodNeed : 1.0f;
+
+                if (nRatio > bestRatio) {
+                    bestRatio = nRatio;
+                    bestNeighbor = ci;
+                }
+            }
+
+            if (bestNeighbor >= 0 && bestRatio > foodRatio + 0.1f) {
+                int migrants = std::max(1, (int)(s.population * 0.01f));
+                migrants = std::min(migrants, s.population - 1); // keep at least 1
+                s.population -= migrants;
+                m_settlements[bestNeighbor].population += migrants;
+            }
+        }
+
+        // Population caps by type
+        int cap = POP_CAP_VILLAGE;
+        if (s.type >= 2) cap = POP_CAP_CITY;
+        else if (s.type >= 1) cap = POP_CAP_MARKET;
+
+        s.population = std::max(1, std::min(s.population, cap));
     }
 }
 
@@ -1223,6 +1645,24 @@ void MedievalEconomy::drawCustomUI() {
             }
             avgFood /= m_settlements.size();
             ImGui::Text("Avg food supply: %.1f days", avgFood);
+        }
+
+        // Trade and wealth summary
+        if (!m_settlements.empty()) {
+            float totalMoney = 0.0f;
+            float avgWheatPrice = 0.0f;
+            int marketCount = 0;
+            for (const auto& s : m_settlements) {
+                totalMoney += s.money;
+                if (s.type >= 1) {
+                    avgWheatPrice += s.prices[(int)Commodity::Wheat];
+                    marketCount++;
+                }
+            }
+            if (marketCount > 0) avgWheatPrice /= marketCount;
+            ImGui::Text("Total money: %.0f coins", totalMoney);
+            ImGui::Text("Avg wheat price: %.2f (base: 1.0)", avgWheatPrice);
+            ImGui::Text("Active trade routes: %d", (int)m_tradeFlows.size());
         }
     }
 

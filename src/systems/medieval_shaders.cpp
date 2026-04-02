@@ -423,7 +423,7 @@ uniform sampler2D u_weather;
 uniform sampler2D u_agriculture;
 uniform sampler2D u_land_use;
 uniform sampler1D u_colormap;
-uniform int   u_display_mode;  // 0=terrain, 1=food, 2=land_use, 3=population, 4=weather
+uniform int   u_display_mode;  // 0=terrain,1=food,2=land_use,3=population,4=weather,5=trade_flow,6=wealth
 uniform ivec2 u_resolution;
 
 // Settlement data (max 256 settlements)
@@ -433,6 +433,14 @@ uniform vec4  u_road_seg[512];         // xy=start UV, zw=end UV
 
 // Road count
 uniform int   u_road_count;
+
+// Trade flow data (max 256 flows)
+uniform int   u_trade_count;
+uniform vec4  u_trade_seg[256];   // xy=start UV, zw=end UV
+uniform vec4  u_trade_info[256];  // x=volume, y=direction (+1/-1), zw=unused
+
+// Settlement wealth data
+uniform vec4  u_settlement_wealth[256]; // xy=position, z=money, w=unused
 
 // ── Helper: distance from point to line segment ──────────────
 float distToSegment(vec2 p, vec2 a, vec2 b) {
@@ -600,6 +608,99 @@ void main() {
         }
     }
 
+    // ── MODE 5: TRADE FLOW ─────────────────────────────────────
+    if (u_display_mode == 5) {
+        // Dark background with terrain outline
+        if (elevation < 1.0) {
+            color = vec3(0.05, 0.08, 0.15);
+        } else {
+            color = vec3(0.12, 0.12, 0.10);
+        }
+
+        // Draw animated trade arrows along trade flow segments
+        for (int i = 0; i < u_trade_count; i++) {
+            vec2 tA = u_trade_seg[i].xy;
+            vec2 tB = u_trade_seg[i].zw;
+            float vol = u_trade_info[i].x;
+            float dir = u_trade_info[i].y;
+
+            // Flip direction if negative
+            if (dir < 0.0) {
+                vec2 tmp = tA;
+                tA = tB;
+                tB = tmp;
+            }
+
+            // Distance from pixel to trade segment
+            vec2 ab = tB - tA;
+            float len2 = dot(ab, ab);
+            if (len2 < 0.000001) continue;
+            float t = clamp(dot(uv - tA, ab) / len2, 0.0, 1.0);
+            vec2 proj = tA + t * ab;
+            float d = length(uv - proj);
+
+            // Arrow width proportional to volume (clamped)
+            float width = 0.002 + 0.001 * clamp(vol / 50.0, 0.0, 3.0);
+
+            if (d < width) {
+                // Animated flow: pulsing dots moving along the segment
+                float segLen = sqrt(len2);
+                float animSpeed = 2.0;
+                float phase = t * segLen * 80.0 - float(u_tick) * animSpeed * 0.1;
+                float pulse = 0.5 + 0.5 * sin(phase);
+
+                // Brightness proportional to trade volume
+                float brightness = clamp(vol / 30.0, 0.1, 1.0);
+                float edge = smoothstep(width, width * 0.3, d);
+
+                // Gold color for trade routes
+                vec3 tradeColor = mix(vec3(0.6, 0.3, 0.1), vec3(1.0, 0.8, 0.2), brightness);
+                tradeColor *= (0.5 + 0.5 * pulse);
+                color = mix(color, tradeColor, edge * brightness);
+            }
+        }
+    }
+
+    // ── MODE 6: WEALTH ──────────────────────────────────────────
+    if (u_display_mode == 6) {
+        if (elevation < 1.0) {
+            color = vec3(0.05, 0.08, 0.15);
+        } else {
+            // Interpolate wealth between settlements for a heatmap effect
+            float totalWeight = 0.0;
+            float weightedWealth = 0.0;
+
+            for (int i = 0; i < u_settlement_count; i++) {
+                vec2 sPos = u_settlement_wealth[i].xy;
+                float sMoney = u_settlement_wealth[i].z;
+
+                float d = length(uv - sPos);
+                // Inverse-distance weighting with falloff
+                float w = 1.0 / (d * d * 2000.0 + 0.1);
+                totalWeight += w;
+                weightedWealth += w * sMoney;
+            }
+
+            float avgWealth = (totalWeight > 0.0) ? weightedWealth / totalWeight : 0.0;
+
+            // Map wealth to color: brown (poor) -> gold (rich)
+            // Normalize: ~100 = moderate, ~1000+ = very rich
+            float wealthNorm = clamp(avgWealth / 500.0, 0.0, 1.0);
+
+            vec3 poor = vec3(0.3, 0.2, 0.1);    // brown
+            vec3 moderate = vec3(0.6, 0.5, 0.2); // amber
+            vec3 rich = vec3(0.9, 0.8, 0.2);     // gold
+
+            if (wealthNorm < 0.5) {
+                color = mix(poor, moderate, wealthNorm * 2.0);
+            } else {
+                color = mix(moderate, rich, (wealthNorm - 0.5) * 2.0);
+            }
+        }
+    }
+
+)" R"(
+
     // ── SETTLEMENT DOTS ──────────────────────────────────────
     // Rendered in all modes
     float dotAlpha = 0.0;
@@ -624,6 +725,14 @@ void main() {
         if (d < radius) {
             float edge = smoothstep(radius, radius * 0.5, d);
             vec3 sColor = settlementColor(sType);
+
+            // In wealth mode, color dots by money
+            if (u_display_mode == 6) {
+                float sMoney = u_settlement_wealth[i].z;
+                float wNorm = clamp(sMoney / 1000.0, 0.0, 1.0);
+                sColor = mix(vec3(0.4, 0.25, 0.1), vec3(1.0, 0.85, 0.15), wNorm);
+            }
+
             dotColor = sColor;
             dotAlpha = max(dotAlpha, edge);
         }
