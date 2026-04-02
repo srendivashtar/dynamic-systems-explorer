@@ -293,18 +293,18 @@ void main() {
     sst = clamp(sst, 15.0, 35.0);
 
     // === BACKGROUND CURRENT (parameterized direction + speed) ===
-    // u_bg_current is a vec2 velocity set from current_dir and current_speed params
-    // Gentle relaxation toward background everywhere
-    u = mix(u, u_bg_current.x, 0.01);
-    v = mix(v, u_bg_current.y, 0.01);
+    // Very gentle global nudge toward background
+    u = mix(u, u_bg_current.x, 0.002);
+    v = mix(v, u_bg_current.y, 0.002);
 
-    // Boundary forcing: strongly enforce background current at edges
-    float edgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    if (edgeDist < 0.1) {
-        float edgeFactor = 1.0 - edgeDist / 0.1;
-        u = mix(u, u_bg_current.x, edgeFactor * 0.3);
-        v = mix(v, u_bg_current.y, edgeFactor * 0.3);
-        sst = mix(sst, 27.0, edgeFactor * 0.05);
+    // Circular boundary forcing: distance from center, not edges
+    float distFromCenter = length(uv - vec2(0.5));
+    float boundaryStart = 0.38; // start forcing at 76% of half-domain
+    if (distFromCenter > boundaryStart) {
+        float t = smoothstep(boundaryStart, 0.5, distFromCenter);
+        u = mix(u, u_bg_current.x, t * 0.4);
+        v = mix(v, u_bg_current.y, t * 0.4);
+        sst = mix(sst, 27.0, t * 0.1);
     }
 
     imageStore(outTex, px, vec4(u, v, h, sst));
@@ -434,14 +434,15 @@ void main() {
     // Clamp for safety
     pressure = clamp(pressure, 990.0, 1030.0);
 
-    // === BOUNDARY FORCING: Sustained trade wind at edges ===
-    float edgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    if (edgeDist < 0.08) {
-        float edgeFactor = 1.0 - edgeDist / 0.08;
-        windU = mix(windU, TRADE_WIND.x, edgeFactor * 0.3);
-        windV = mix(windV, TRADE_WIND.y, edgeFactor * 0.3);
-        humidity = mix(humidity, 0.6, edgeFactor * 0.2);
-        pressure = mix(pressure, 1013.0, edgeFactor * 0.2);
+    // === CIRCULAR BOUNDARY FORCING: Sustained trade wind ===
+    float distFromCenter = length(uv - vec2(0.5));
+    float bndStart = 0.38;
+    if (distFromCenter > bndStart) {
+        float t = smoothstep(bndStart, 0.5, distFromCenter);
+        windU = mix(windU, TRADE_WIND.x, t * 0.4);
+        windV = mix(windV, TRADE_WIND.y, t * 0.4);
+        humidity = mix(humidity, 0.6, t * 0.3);
+        pressure = mix(pressure, 1013.0, t * 0.3);
     }
 
     imageStore(outTex, px, vec4(windU, windV, humidity, pressure));
