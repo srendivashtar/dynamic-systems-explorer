@@ -292,18 +292,20 @@ void main() {
     sst = mix(sst, sstAvg, 0.001);
     sst = clamp(sst, 15.0, 35.0);
 
-    // === BACKGROUND CURRENT (parameterized direction + speed) ===
-    // Very gentle global nudge toward background
-    u = mix(u, u_bg_current.x, 0.002);
-    v = mix(v, u_bg_current.y, 0.002);
+    // === BACKGROUND CURRENT FORCING ===
+    // Constant forcing everywhere: accelerate toward background current
+    // This acts like a body force (e.g., large-scale pressure gradient driving the current)
+    float bgForceStrength = 0.05; // strong enough to establish flow within ~20 ticks
+    u += (u_bg_current.x - u) * bgForceStrength;
+    v += (u_bg_current.y - v) * bgForceStrength;
 
-    // Circular boundary forcing: distance from center, not edges
+    // Stronger enforcement at domain boundary (inflow condition)
     float distFromCenter = length(uv - vec2(0.5));
-    float boundaryStart = 0.38; // start forcing at 76% of half-domain
+    float boundaryStart = 0.35;
     if (distFromCenter > boundaryStart) {
         float t = smoothstep(boundaryStart, 0.5, distFromCenter);
-        u = mix(u, u_bg_current.x, t * 0.4);
-        v = mix(v, u_bg_current.y, t * 0.4);
+        u = mix(u, u_bg_current.x, t * 0.6);
+        v = mix(v, u_bg_current.y, t * 0.6);
         sst = mix(sst, 27.0, t * 0.1);
     }
 
