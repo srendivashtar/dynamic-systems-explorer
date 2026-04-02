@@ -1479,10 +1479,10 @@ float getScalarValue(int mode, vec4 data) {
 float worldHeight(vec2 uv) {
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return -1.0;
     float elev = texture(u_terrain, uv).r;
-    // Scale: domain is 1x1 in XZ, height in same units
-    // Peak ~800m in a 20000m domain = 0.04 units
-    // Apply exaggeration to make terrain visible
-    return elev / DOMAIN_SIZE * u_cam_height * 10.0;
+    // Scale: domain is 1x1 in XZ
+    // Base scale: 800m peak in 20000m domain = 0.04 units (too flat)
+    // Multiply by 30 * exaggeration so terrain is clearly visible
+    return elev / DOMAIN_SIZE * u_cam_height * 30.0;
 }
 
 // Water surface height (sea level = 0 in world)
@@ -1505,7 +1505,7 @@ RayHit marchRay(vec3 ro, vec3 rd) {
 
     float tMax = 8.0;     // max ray distance
     // Step size adapts to camera distance — finer when zoomed in
-    float dt = max(0.001, u_cam_dist * 0.005);
+    float dt = max(0.0005, u_cam_dist * 0.002);
     float t = 0.0;
 
     // Skip ahead to near the domain bounding box to save steps
@@ -1519,7 +1519,7 @@ RayHit marchRay(vec3 ro, vec3 rd) {
         if (tSkip > 0.0) t = tSkip * 0.9; // start just before bounding sphere
     }
 
-    for (int i = 0; i < 300; i++) {
+    for (int i = 0; i < 500; i++) {
         vec3 p = ro + rd * t;
 
         // Map world XZ to UV (domain is centered at 0.5, 0.5)
@@ -1743,9 +1743,18 @@ void main() {
         }
 )" R"(
         // Get UV on terrain grid
-        vec2 uv = clamp(hit.uv, vec2(0.001), vec2(0.999));
+        vec2 rawUV = hit.uv;
+        vec2 uv = clamp(rawUV, vec2(0.001), vec2(0.999));
         vec4 terrain = texture(u_terrain, uv);
         float elev = terrain.r;
+
+        // Domain edge blend: 0 = fully inside, 1 = at edge
+        float edgeDist = max(max(-rawUV.x, rawUV.x - 1.0), max(-rawUV.y, rawUV.y - 1.0));
+        float edgeBlend = smoothstep(-0.05, 0.02, edgeDist);
+        // At the edge, force ocean look (deep water)
+        if (edgeBlend > 0.0 && elev < 0.0) {
+            elev = mix(elev, -500.0, edgeBlend); // deep ocean at edge
+        }
 
         // Compute normal for lighting
         float texelSize = 1.0 / float(u_grid_res);
@@ -1854,19 +1863,54 @@ void main() {
                 if (t > 0.8) color = mix(color, vec3(0.85, 0.85, 0.88), (t - 0.8) / 0.2);
             }
 
-            // Flora
+            // Flora — enhanced with canopy roughness and tree-crown bumps
             if (floraDensity > 0.01) {
+                float canopy = floraData.b; // canopy height 0-1
                 vec3 vegColor;
-                if (floraType < 0.5) vegColor = vec3(0.55, 0.72, 0.35);
-                else if (floraType < 1.5) vegColor = vec3(0.15, 0.42, 0.22);
-                else if (floraType < 2.5) vegColor = vec3(0.25, 0.55, 0.35);
-                else if (floraType < 3.5) vegColor = vec3(0.08, 0.38, 0.06);
-                else if (floraType < 4.5) vegColor = vec3(0.12, 0.45, 0.18);
-                else vegColor = vec3(0.48, 0.48, 0.25);
+                // Base color by type
+                if (floraType < 0.5) vegColor = vec3(0.55, 0.72, 0.35);       // strand: light green
+                else if (floraType < 1.5) vegColor = vec3(0.12, 0.38, 0.18);  // mangrove: dark
+                else if (floraType < 2.5) vegColor = vec3(0.2, 0.55, 0.3);    // wetland: blue-green
+                else if (floraType < 3.5) vegColor = vec3(0.06, 0.32, 0.04);  // rainforest: deep green
+                else if (floraType < 4.5) vegColor = vec3(0.1, 0.4, 0.15);    // cloud forest: misty green
+                else vegColor = vec3(0.45, 0.45, 0.22);                       // scrub: olive
 
-                vegColor *= 0.8 + 0.4 * licHash(uv * 80.0);
-                vegColor *= mix(0.5, 1.0, floraHealth);
-                color = mix(color, vegColor, clamp(floraDensity * 1.8, 0.0, 0.85));
+                // Canopy crown texture: clusters of lighter/darker patches
+                float crownNoise1 = licHash(uv * 120.0); // individual tree scale
+                float crownNoise2 = licHash(uv * 40.0);  // canopy cluster scale
+                float crownBump = crownNoise1 * 0.4 + crownNoise2 * 0.3;
+
+                // Tree crown highlights: lit side of canopy is brighter
+                float canopyLight = 0.7 + 0.6 * crownBump;
+                vegColor *= canopyLight;
+
+                // Color variation within canopy: some trees slightly different hue
+                float hueShift = licHash(uv * 60.0 + 7.7) * 0.15 - 0.075;
+                vegColor.r += hueShift;
+                vegColor.b -= hueShift * 0.5;
+
+                // Darker understory visible in gaps (low density = see through to ground)
+                vec3 understory = color * 0.5; // darkened ground beneath
+                float canopyCover = clamp(floraDensity * 2.0 * (0.5 + canopy), 0.0, 0.9);
+
+                // Perturb the normal for canopy bumpiness (affects hillshading)
+                vec3 canopyNormal = normal;
+                if (canopy > 0.1) {
+                    float bx = licHash(uv * 120.0 + 0.5) - 0.5;
+                    float bz = licHash(uv * 120.0 + 3.3) - 0.5;
+                    canopyNormal = normalize(normal + vec3(bx, 0, bz) * canopy * 0.8);
+                }
+                float canopyDiffuse = max(dot(canopyNormal, sunDir), 0.0);
+                float canopyLighting = 0.3 + 0.7 * mix(moonDiffuse * 0.15, canopyDiffuse, dayFactor);
+                vegColor *= canopyLighting / max(lighting, 0.01); // replace base lighting with canopy lighting
+
+                // Health: unhealthy = desaturated, yellowing
+                float healthSat = mix(0.3, 1.0, clamp(floraHealth, 0.0, 1.0));
+                vec3 grey = vec3(dot(vegColor, vec3(0.3, 0.5, 0.2)));
+                vegColor = mix(grey, vegColor, healthSat);
+                if (floraHealth < 0.3) vegColor = mix(vegColor, vec3(0.5, 0.45, 0.2), 0.3); // yellowing
+
+                color = mix(understory, vegColor, canopyCover);
             }
 
             // ── River channels ──
@@ -1917,7 +1961,7 @@ void main() {
         // ── VALLEY FOG at dawn ──────────────────────────────────
         // Translucent fog in low-elevation areas where humidity is high
         float fogBaseH = 0.0;
-        float fogTopH = 100.0 / DOMAIN_SIZE * u_cam_height * 10.0;
+        float fogTopH = 100.0 / DOMAIN_SIZE * u_cam_height * 30.0;
 
         if (solar3d < 0.35 && rd.y != 0.0) {
             float tFogEntry = (fogBaseH - camPos.y) / rd.y;
@@ -1958,7 +2002,7 @@ void main() {
         // Low stratus (200-500m): from atmo_surface humidity
         // Mid cumulus (800-1500m): from atmo_mid cloud density
         // High cirrus (2000-3000m): from atmo_upper temperature variation
-        float heightScale = u_cam_height * 10.0;
+        float heightScale = u_cam_height * 30.0;
 
         // Cloud color varies with time of day
         vec3 dayCloud = vec3(0.95, 0.95, 0.98) + vec3(0.05, 0.03, 0.01) * max(dot(sunDir, vec3(0,1,0)), 0.0);
