@@ -1,7 +1,7 @@
 #include "app.h"
 #include "systems/lorenz.h"
-#include "systems/double_pendulum.h"
 #include "systems/complex_fractal.h"
+#include "systems/pendulum_phase_space.h"
 #include "systems/fractal_formula.h"
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -14,7 +14,7 @@ App::App() {}
 
 void App::init() {
     m_systems.push_back(std::make_unique<LorenzSystem>());
-    m_systems.push_back(std::make_unique<DoublePendulum>());
+    m_systems.push_back(std::make_unique<PendulumPhaseSpace>());
     m_systems.push_back(std::make_unique<ComplexFractal>());
     m_currentSystem = 2; // start on fractal
 }
@@ -36,6 +36,13 @@ void App::update() {
         sys->dispatchCompute(viewportWidth, viewportHeight);
         PROFILE_VALUE("Viewport pixels", (int64_t)(viewportWidth * viewportHeight));
     }
+
+    // Step live sims for PendulumPhaseSpace
+    auto* phase = dynamic_cast<PendulumPhaseSpace*>(sys.get());
+    if (phase) {
+        phase->setCursorPos(viewportMouseX, viewportMouseY);
+        phase->stepLiveSims(10, 0.01);
+    }
 }
 
 void App::renderUI() {
@@ -49,21 +56,19 @@ void App::renderUI() {
         ImGui::DockBuilderAddNode(dockId, ImGuiDockNodeFlags_DockSpace);
         ImGui::DockBuilderSetNodeSize(dockId, ImGui::GetMainViewport()->Size);
 
-        // Split: left panel (20%) | center
         ImGuiID dockLeft, dockCenter;
-        ImGui::DockBuilderSplitNode(dockId, ImGuiDir_Left, 0.20f, &dockLeft, &dockCenter);
+        ImGui::DockBuilderSplitNode(dockId, ImGuiDir_Left, 0.18f, &dockLeft, &dockCenter);
 
-        // Split center: viewport | right panel (20%)
         ImGuiID dockRight;
-        ImGui::DockBuilderSplitNode(dockCenter, ImGuiDir_Right, 0.22f, &dockRight, &dockCenter);
+        ImGui::DockBuilderSplitNode(dockCenter, ImGuiDir_Right, 0.25f, &dockRight, &dockCenter);
 
-        // Split right: info (top) | controls (bottom)
         ImGuiID dockRightTop, dockRightBottom;
-        ImGui::DockBuilderSplitNode(dockRight, ImGuiDir_Down, 0.35f, &dockRightBottom, &dockRightTop);
+        ImGui::DockBuilderSplitNode(dockRight, ImGuiDir_Down, 0.25f, &dockRightBottom, &dockRightTop);
 
         ImGui::DockBuilderDockWindow("Systems", dockLeft);
         ImGui::DockBuilderDockWindow("Viewport", dockCenter);
-        ImGui::DockBuilderDockWindow("Info", dockRightTop);
+        ImGui::DockBuilderDockWindow("Simulation", dockRightTop);
+        ImGui::DockBuilderDockWindow("Info", dockRightBottom);
         ImGui::DockBuilderDockWindow("Controls", dockRightBottom);
         ImGui::DockBuilderFinish(dockId);
     }
@@ -87,6 +92,7 @@ void App::renderUI() {
             ImGui::MenuItem("Systems Panel", nullptr, &m_showSystems);
             ImGui::MenuItem("Controls Panel", nullptr, &m_showControls);
             ImGui::MenuItem("Info Panel", nullptr, &m_showInfo);
+            ImGui::MenuItem("Simulation Panel", nullptr, &m_showSimPanel);
             ImGui::EndMenu();
         }
         ImGui::EndMainMenuBar();
@@ -96,6 +102,7 @@ void App::renderUI() {
     drawViewport();
     if (m_showControls) drawControlBar();
     if (m_showInfo) drawInfoPanel();
+    drawSimulationPanel();
 }
 
 // ── System Panel (left sidebar) ─────────────────────────────
@@ -123,6 +130,12 @@ void App::drawSystemPanel() {
     if (fractal) {
         ImGui::Separator();
         fractal->drawCustomUI();
+    }
+
+    auto* phase = dynamic_cast<PendulumPhaseSpace*>(m_systems[m_currentSystem].get());
+    if (phase) {
+        ImGui::Separator();
+        phase->drawCustomUI();
     }
 
     // Auto-generated parameter sliders
@@ -290,6 +303,18 @@ void App::drawInfoPanel() {
     ImGui::Separator();
     ImGui::Text("%.1f FPS", ImGui::GetIO().Framerate);
 
+    ImGui::End();
+}
+
+// ── Simulation Panel ────────────────────────────────────────
+
+void App::drawSimulationPanel() {
+    auto* phase = dynamic_cast<PendulumPhaseSpace*>(m_systems[m_currentSystem].get());
+    if (!phase) return;
+    if (!m_showSimPanel) return;
+
+    ImGui::Begin("Simulation", &m_showSimPanel);
+    phase->drawSimPanel();
     ImGui::End();
 }
 

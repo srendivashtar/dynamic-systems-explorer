@@ -32,9 +32,11 @@ private:
     bool m_showControls = true;
     bool m_showInfo = true;
     bool m_firstFrame = true;
+    bool m_showSimPanel = true;
 
     void drawSystemPanel();
     void drawViewport();
     void drawControlBar();
     void drawInfoPanel();
+    void drawSimulationPanel();
 };
