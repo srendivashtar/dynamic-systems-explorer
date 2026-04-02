@@ -1,0 +1,17 @@
+add_executable(diagnostic_test
+    diagnostic_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/lorenz.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/double_pendulum.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/complex_fractal.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/pendulum_phase_space.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/fractal_formula.cpp
+    ${CMAKE_SOURCE_DIR}/src/render/shader_compiler.cpp
+    ${CMAKE_SOURCE_DIR}/src/render/colormap.cpp
+    ${CMAKE_SOURCE_DIR}/src/render/gpu_renderer.cpp
+    ${CMAKE_SOURCE_DIR}/src/render/trajectory_renderer.cpp
+    ${CMAKE_SOURCE_DIR}/src/sim/integrator.cpp
+    ${CMAKE_SOURCE_DIR}/src/export/screenshot.cpp
+    ${CMAKE_SOURCE_DIR}/src/export/csv_export.cpp
+)
+target_include_directories(diagnostic_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(diagnostic_test PRIVATE imgui_lib implot_lib glad_gl glfw glm::glm stb_lib)
