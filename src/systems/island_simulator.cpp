@@ -735,7 +735,7 @@ void IslandSimulator::onScroll(double, double yoff, bool ctrl, bool shift, bool 
         } else {
             // Scroll: zoom (camera distance)
             m_camDist *= (yoff > 0) ? 0.9f : 1.1f;
-            m_camDist = std::max(0.5f, std::min(10.0f, m_camDist));
+            m_camDist = std::max(0.05f, std::min(10.0f, m_camDist));
         }
     } else {
         m_zoom *= (yoff > 0) ? 1.1 : 0.9;

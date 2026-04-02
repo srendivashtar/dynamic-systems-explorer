@@ -1504,7 +1504,8 @@ RayHit marchRay(vec3 ro, vec3 rd) {
     hit.dist = 0.0;
 
     float tMax = 8.0;     // max ray distance
-    float dt = 0.01;     // larger initial step (refined when close)
+    // Step size adapts to camera distance — finer when zoomed in
+    float dt = max(0.001, u_cam_dist * 0.005);
     float t = 0.0;
 
     // Skip ahead to near the domain bounding box to save steps
@@ -1627,28 +1628,71 @@ void main() {
         vec3 fogColor3d = mix(vec3(0.05, 0.06, 0.1), vec3(0.6, 0.68, 0.8), dayFactor);
         fogColor3d = mix(fogColor3d, vec3(0.7, 0.5, 0.35), twilightFactor * 0.5);
 
+)" R"(
         if (!hit.hitTerrain && !hit.hitWater) {
-            // Check if ray hits infinite ocean plane beyond domain
+            // Infinite ocean: ray missed domain, intersect y=0 plane
+            // Sample simulated ocean at clamped edge UV for seamless transition
             if (rd.y < -0.001 && camPos.y > 0.0) {
                 float tOcean = -camPos.y / rd.y;
                 vec3 oceanHitPos = camPos + rd * tOcean;
+                vec2 oceanUV = oceanHitPos.xz + vec2(0.5);
 
-                float horizonFade = clamp(tOcean / 6.0, 0.0, 1.0);
-                vec3 dayOcean = mix(vec3(0.03, 0.08, 0.22), vec3(0.4, 0.5, 0.65), horizonFade);
-                vec3 nightOcean = mix(vec3(0.005, 0.01, 0.03), vec3(0.02, 0.03, 0.06), horizonFade);
-                vec3 oceanColor = mix(nightOcean, dayOcean, dayFactor);
+                // Clamp to domain edge — this is what makes it seamless
+                // The simulated ocean at the edge extends outward
+                vec2 edgeUV = clamp(oceanUV, vec2(0.01), vec2(0.99));
 
+                // Sample simulated data at edge (extends last simulated values outward)
+                vec4 edgeOcean = texture(u_ocean_sfc, edgeUV);
+                float edgeSST = edgeOcean.a;
+                float edgeDepth = max(-texture(u_terrain, edgeUV).r, 100.0); // at least 100m deep beyond domain
+
+                // Distance from domain edge — for gentle blend to open ocean
+                float domainDist = max(0.0, max(abs(oceanUV.x - 0.5) - 0.5, abs(oceanUV.y - 0.5) - 0.5));
+                float blendT = smoothstep(0.0, 0.3, domainDist); // smooth over 30% of domain width
+
+                // Base color from depth + SST (same formula as simulated water)
+                vec3 deepBlue = vec3(0.02, 0.05, 0.15);
+                vec3 shallowTurq = vec3(0.1, 0.5, 0.6);
+                float depthT = clamp(edgeDepth / 200.0, 0.0, 1.0);
+                // Beyond domain is all deep ocean
+                depthT = mix(depthT, 1.0, blendT);
+                vec3 oceanColor = mix(shallowTurq, deepBlue, depthT);
+
+                // Day/night coloring (same as simulated water lighting)
+                vec3 nightWater = oceanColor * 0.15;
+                oceanColor = mix(nightWater, oceanColor, dayFactor);
+
+                // Wave texture (matches simulated style)
                 float waveNoise = licHash(oceanHitPos.xz * 5.0 + float(u_tick) * 0.002);
-                oceanColor += vec3(0.02) * waveNoise * dayFactor;
+                oceanColor += vec3(0.015) * waveNoise * dayFactor;
 
-                // Sun/moon glint
+                // LIC streaks from edge current (extend the flow pattern)
+                vec2 edgeVel = edgeOcean.rg;
+                float edgeSpeed = length(edgeVel);
+                float pixSz = 1.0 / (float(u_grid_res) * max(u_zoom, 0.5));
+                // Only do LIC near domain (expensive)
+                if (domainDist < 0.2 && edgeSpeed > 0.01) {
+                    float lic = computeLIC(edgeUV, edgeVel, pixSz);
+                    float licStr = clamp(edgeSpeed * 3.0, 0.0, 0.4);
+                    oceanColor *= mix(1.0, lic * 1.2 + 0.4, licStr * (1.0 - blendT));
+                }
+
+                // Sun/moon glint (same as simulated water)
                 vec3 glintDir = (dayFactor > 0.3) ? sunDir : moonDir;
+                vec3 waterNorm = normalize(vec3(-edgeVel.x * 0.01, 1.0, -edgeVel.y * 0.01));
                 vec3 halfDir2 = normalize(glintDir + normalize(-rd));
-                float glint = pow(max(dot(vec3(0,1,0), halfDir2), 0.0), 256.0);
+                float glint = pow(max(dot(waterNorm, halfDir2), 0.0), 128.0);
                 vec3 glintCol = mix(vec3(0.15, 0.18, 0.3), vec3(1.0, 0.9, 0.7), dayFactor);
                 oceanColor += glintCol * glint * mix(0.08, 0.3, dayFactor);
 
-                oceanColor = mix(oceanColor, fogColor3d, horizonFade * 0.7);
+                // Fresnel
+                float viewDot = abs(dot(normalize(-rd), vec3(0,1,0)));
+                oceanColor *= 0.5 + 0.5 * viewDot;
+
+                // Horizon fog
+                float horizonFade = clamp(tOcean / 5.0, 0.0, 1.0);
+                oceanColor = mix(oceanColor, fogColor3d, horizonFade * 0.6);
+
                 imageStore(outTex, px, vec4(oceanColor, 1.0));
                 return;
             }
@@ -1909,41 +1953,69 @@ void main() {
             }
         }
 
-        // ── VOLUMETRIC CLOUDS along the ray ──────────────────
-        float cloudBaseH = 0.04 * u_cam_height * 10.0;
-        float cloudTopH  = 0.06 * u_cam_height * 10.0;
+        // ── MULTI-LAYER VOLUMETRIC CLOUDS ────────────────────
+        // Three cloud layers at different altitudes:
+        // Low stratus (200-500m): from atmo_surface humidity
+        // Mid cumulus (800-1500m): from atmo_mid cloud density
+        // High cirrus (2000-3000m): from atmo_upper temperature variation
+        float heightScale = u_cam_height * 10.0;
+
+        // Cloud color varies with time of day
+        vec3 dayCloud = vec3(0.95, 0.95, 0.98) + vec3(0.05, 0.03, 0.01) * max(dot(sunDir, vec3(0,1,0)), 0.0);
+        vec3 nightCloud = vec3(0.1, 0.12, 0.18);
+        vec3 dawnCloud = vec3(0.95, 0.65, 0.45);
+        vec3 cloudCol = mix(nightCloud, dayCloud, dayFactor);
+        cloudCol = mix(cloudCol, dawnCloud, twilightFactor * 0.6);
 
         if (rd.y != 0.0) {
-            float tCloudEntry = (cloudBaseH - camPos.y) / rd.y;
-            float tCloudExit  = (cloudTopH - camPos.y) / rd.y;
-            if (tCloudEntry > tCloudExit) { float tmp = tCloudEntry; tCloudEntry = tCloudExit; tCloudExit = tmp; }
-            tCloudEntry = max(tCloudEntry, 0.0);
-            tCloudExit  = min(tCloudExit, hit.dist);
+            // March through each cloud layer
+            float layerBases[3] = float[3](0.01 * heightScale, 0.04 * heightScale, 0.1 * heightScale);
+            float layerTops[3]  = float[3](0.025 * heightScale, 0.075 * heightScale, 0.15 * heightScale);
 
-            if (tCloudExit > tCloudEntry) {
-                float cloudAccum = 0.0;
-                int cloudSteps = 8;
-                float cloudDt = (tCloudExit - tCloudEntry) / float(cloudSteps);
-                for (int ci = 0; ci < cloudSteps; ci++) {
-                    float tc = tCloudEntry + (float(ci) + 0.5) * cloudDt;
-                    vec3 cp = camPos + rd * tc;
-                    vec2 cuv = cp.xz + vec2(0.5);
-                    if (cuv.x > 0.0 && cuv.x < 1.0 && cuv.y > 0.0 && cuv.y < 1.0) {
-                        float cd = texture(u_atmo_mid_layer, cuv).a;
-                        float cn = licHash(cuv * 15.0 + float(u_tick) * 0.0005 + cp.y * 50.0);
-                        cd *= (0.5 + 0.8 * cn);
-                        cloudAccum += cd * cloudDt * 15.0;
+            for (int layer = 0; layer < 3; layer++) {
+                float cBase = layerBases[layer];
+                float cTop  = layerTops[layer];
+                float tEntry = (cBase - camPos.y) / rd.y;
+                float tExit  = (cTop - camPos.y) / rd.y;
+                if (tEntry > tExit) { float tmp = tEntry; tEntry = tExit; tExit = tmp; }
+                tEntry = max(tEntry, 0.0);
+                tExit  = min(tExit, hit.dist);
+
+                if (tExit > tEntry && tExit > 0.0) {
+                    float accum = 0.0;
+                    int steps = 6;
+                    float cdt = (tExit - tEntry) / float(steps);
+                    for (int ci = 0; ci < steps; ci++) {
+                        float tc = tEntry + (float(ci) + 0.5) * cdt;
+                        vec3 cp = camPos + rd * tc;
+                        vec2 cuv = clamp(cp.xz + vec2(0.5), vec2(0.01), vec2(0.99));
+
+                        float cd = 0.0;
+                        if (layer == 0) {
+                            // Low stratus: from surface humidity
+                            float h = texture(u_atmo_sfc, cuv).b;
+                            cd = max(0.0, h - 0.55) * 3.0; // only forms when humid
+                        } else if (layer == 1) {
+                            // Mid cumulus: from atmo_mid cloud channel
+                            cd = texture(u_atmo_mid_layer, cuv).a;
+                        } else {
+                            // High cirrus: thin wispy clouds from upper atmo variation
+                            float upperT = texture(u_terrain, cuv).b; // use slope as proxy for wind-driven cirrus
+                            cd = upperT * 0.15;
+                        }
+
+                        // 3D noise shapes the cloud
+                        float cn = licHash(cuv * (10.0 + float(layer) * 8.0) + float(u_tick) * 0.0003 + cp.y * 30.0);
+                        cd *= (0.4 + cn * 0.8);
+                        accum += cd * cdt * 12.0;
                     }
+                    accum = clamp(accum, 0.0, 0.7);
+
+                    // High clouds are thinner and more transparent
+                    if (layer == 2) accum *= 0.4;
+
+                    color = mix(color, cloudCol, accum);
                 }
-                cloudAccum = clamp(cloudAccum, 0.0, 0.8);
-                // Cloud color: white day, grey-blue night, pink at dawn
-                vec3 dayCloud = vec3(0.95, 0.95, 0.98)
-                    + vec3(0.05, 0.03, 0.01) * max(dot(sunDir, vec3(0,1,0)), 0.0);
-                vec3 nightCloud = vec3(0.1, 0.12, 0.18);
-                vec3 dawnCloud = vec3(0.95, 0.65, 0.45);
-                vec3 cloudCol = mix(nightCloud, dayCloud, dayFactor);
-                cloudCol = mix(cloudCol, dawnCloud, twilightFactor * 0.6);
-                color = mix(color, cloudCol, cloudAccum);
             }
         }
 
