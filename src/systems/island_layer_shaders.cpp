@@ -1376,15 +1376,49 @@ void main() {
         RayHit hit = marchRay(camPos, rd);
 
         if (!hit.hitTerrain && !hit.hitWater) {
+            // Check if ray hits infinite ocean plane (y=0) beyond the simulated domain
+            if (rd.y < -0.001 && camPos.y > 0.0) {
+                float tOcean = -camPos.y / rd.y;
+                vec3 oceanHitPos = camPos + rd * tOcean;
+
+                // Infinite ocean: deep blue, getting lighter near horizon
+                float oceanDist = length(oceanHitPos.xz);
+                float horizonFade = clamp(tOcean / 6.0, 0.0, 1.0);
+                vec3 oceanColor = mix(vec3(0.03, 0.08, 0.22), vec3(0.4, 0.5, 0.65), horizonFade);
+
+                // Subtle wave texture
+                float waveNoise = licHash(oceanHitPos.xz * 5.0 + float(u_tick) * 0.002);
+                oceanColor += vec3(0.02) * waveNoise;
+
+                // Sun glint on distant ocean
+                float timeAngle = float(u_tick) * 0.004;
+                vec3 sunDir2 = normalize(vec3(-0.5 + 0.2 * cos(timeAngle), 0.8, -0.3));
+                vec3 halfDir2 = normalize(sunDir2 + normalize(-rd));
+                float glint = pow(max(dot(vec3(0,1,0), halfDir2), 0.0), 256.0);
+                oceanColor += vec3(1.0, 0.9, 0.7) * glint * 0.3;
+
+                // Fog at distance
+                oceanColor = mix(oceanColor, vec3(0.6, 0.68, 0.8), horizonFade * 0.7);
+
+                imageStore(outTex, px, vec4(oceanColor, 1.0));
+                return;
+            }
+
             // Sky gradient
             float skyT = clamp(rd.y * 2.0 + 0.3, 0.0, 1.0);
-            vec3 skyLow = vec3(0.6, 0.7, 0.85);
-            vec3 skyHigh = vec3(0.25, 0.4, 0.75);
+            vec3 skyLow = vec3(0.65, 0.72, 0.88);
+            vec3 skyHigh = vec3(0.3, 0.45, 0.8);
             float timeAngle = float(u_tick) * 0.004;
-            // Sunset/sunrise tint
             float sunsetFactor = max(0.0, -rd.y + 0.1) * max(0.0, cos(timeAngle));
             vec3 skyColor = mix(skyLow, skyHigh, skyT);
-            skyColor = mix(skyColor, vec3(0.9, 0.5, 0.3), sunsetFactor * 0.3);
+            skyColor = mix(skyColor, vec3(0.95, 0.55, 0.3), sunsetFactor * 0.3);
+
+            // Sun disc
+            vec3 sunDir2 = normalize(vec3(-0.5 + 0.2 * cos(timeAngle), 0.6, -0.3 + 0.2 * sin(timeAngle)));
+            float sunDot = max(dot(rd, sunDir2), 0.0);
+            skyColor += vec3(1.0, 0.9, 0.7) * pow(sunDot, 256.0) * 2.0; // bright disc
+            skyColor += vec3(0.8, 0.6, 0.3) * pow(sunDot, 8.0) * 0.15;  // glow
+
             imageStore(outTex, px, vec4(skyColor, 1.0));
             return;
         }
@@ -1486,18 +1520,54 @@ void main() {
             color *= 0.95 + 0.1 * licHash(uv * 300.0); // micro texture
         }
 
-        // Clouds
+)" R"(
+        // Cloud shadow on surface (from cloud data at this UV)
         if (cloudDensity > 0.03) {
-            float shadow = clamp(cloudDensity * 0.5, 0.0, 0.3);
-            color *= (1.0 - shadow);
-            float cloudNoise = licHash(uv * 20.0 + float(u_tick) * 0.001);
-            vec3 cloudCol = vec3(0.95, 0.95, 0.97);
-            color = mix(color, cloudCol, clamp(cloudDensity * (0.5 + 0.3 * cloudNoise), 0.0, 0.5));
+            color *= 1.0 - clamp(cloudDensity * 0.4, 0.0, 0.3);
         }
 
         // Distance fog
-        float fogT = clamp(hit.dist / 4.0, 0.0, 0.4);
-        color = mix(color, vec3(0.6, 0.65, 0.75), fogT);
+        float fogT = clamp(hit.dist / 3.0, 0.0, 0.5);
+        vec3 fogColor = vec3(0.6, 0.68, 0.8);
+        color = mix(color, fogColor, fogT);
+
+        // ── VOLUMETRIC CLOUDS along the ray ──────────────────
+        // Cloud layer sits at a fixed altitude band above the terrain
+        float cloudBaseH = 0.04 * u_cam_height * 10.0;  // ~800m scaled
+        float cloudTopH  = 0.06 * u_cam_height * 10.0;  // ~1200m scaled
+
+        // Check if ray passes through cloud band
+        // March a few steps through the cloud altitude band
+        if (rd.y != 0.0) {
+            float tCloudEntry = (cloudBaseH - camPos.y) / rd.y;
+            float tCloudExit  = (cloudTopH - camPos.y) / rd.y;
+            if (tCloudEntry > tCloudExit) { float tmp = tCloudEntry; tCloudEntry = tCloudExit; tCloudExit = tmp; }
+            tCloudEntry = max(tCloudEntry, 0.0);
+            tCloudExit  = min(tCloudExit, hit.dist); // don't render clouds behind terrain
+
+            if (tCloudExit > tCloudEntry) {
+                float cloudAccum = 0.0;
+                int cloudSteps = 8;
+                float cloudDt = (tCloudExit - tCloudEntry) / float(cloudSteps);
+                for (int ci = 0; ci < cloudSteps; ci++) {
+                    float tc = tCloudEntry + (float(ci) + 0.5) * cloudDt;
+                    vec3 cp = camPos + rd * tc;
+                    vec2 cuv = cp.xz + vec2(0.5);
+                    if (cuv.x > 0.0 && cuv.x < 1.0 && cuv.y > 0.0 && cuv.y < 1.0) {
+                        float cd = texture(u_atmo_mid_layer, cuv).a;
+                        // Add noise for 3D cloud shape
+                        float cn = licHash(cuv * 15.0 + float(u_tick) * 0.0005 + cp.y * 50.0);
+                        cd *= (0.5 + 0.8 * cn);
+                        cloudAccum += cd * cloudDt * 15.0;
+                    }
+                }
+                cloudAccum = clamp(cloudAccum, 0.0, 0.8);
+                vec3 cloudCol = vec3(0.95, 0.95, 0.98);
+                // Sunlit clouds
+                cloudCol += vec3(0.05, 0.03, 0.01) * max(dot(sunDir, vec3(0,1,0)), 0.0);
+                color = mix(color, cloudCol, cloudAccum);
+            }
+        }
 
         imageStore(outTex, px, vec4(color, 1.0));
         return;

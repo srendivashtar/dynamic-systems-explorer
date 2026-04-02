@@ -160,7 +160,7 @@ private:
     float m_camOrbit = 45.0f;     // horizontal angle (degrees)
     float m_camTilt = 35.0f;      // vertical angle (degrees, 0=horizon, 90=top-down)
     float m_camDist = 1.5f;       // distance from center (in domain units)
-    float m_camHeight = 0.5f;     // vertical height scale for terrain exaggeration
+    float m_camHeight = 0.15f;    // reduced vertical exaggeration for realistic proportions
 
     // Params (sliders)
     std::vector<ParamDescriptor> m_params;
