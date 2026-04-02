@@ -138,7 +138,7 @@ int main() {
                 for (float tilt : tilts) {
                     sim.setCameraOrbit(orbit);
                     sim.setCameraTilt(tilt);
-                    sim.setCameraDist(0.8f);
+                    sim.setCameraDist(0.7f);
                     sim.dispatchCompute(W, H);
                     GLuint tex = sim.getTexture();
                     if (!tex) continue;

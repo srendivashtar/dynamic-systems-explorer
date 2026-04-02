@@ -162,8 +162,8 @@ private:
     // 3D camera (orbit around island)
     bool m_view3D = true;
     float m_camOrbit = 45.0f;     // horizontal angle (degrees)
-    float m_camTilt = 75.0f;      // nearly top-down to show island clearly
-    float m_camDist = 0.8f;       // closer default to fill viewport with island
+    float m_camTilt = 50.0f;      // moderate angle — shows both terrain relief and land area
+    float m_camDist = 0.7f;       // balanced: close enough to see detail, far enough for full island
     float m_camHeight = 0.15f;    // reduced vertical exaggeration for realistic proportions
 
     // Params (sliders)

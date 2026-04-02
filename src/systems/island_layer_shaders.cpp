@@ -1781,8 +1781,8 @@ void main() {
         float sunDiffuse = max(dot(normal, sunDir), 0.0);
         float moonDiffuse = max(dot(normal, moonDir), 0.0);
         // Lighting as vec3: warm sunlight, no blue bias on land
-        vec3 dayAmbient = vec3(0.4, 0.38, 0.3); // warm ambient
-        vec3 dayDirect = vec3(1.0, 0.9, 0.7) * sunDiffuse; // warm golden sunlight
+        vec3 dayAmbient = vec3(0.3, 0.28, 0.22); // reduced ambient for more contrast
+        vec3 dayDirect = vec3(1.2, 1.05, 0.8) * sunDiffuse; // stronger sunlight for sharper shadows
         vec3 nightAmbient = vec3(0.1, 0.12, 0.18); // cool moonlight ambient
         vec3 nightDirect = vec3(0.15, 0.2, 0.3) * moonDiffuse; // blue moonlight
         vec3 lightColor = mix(nightAmbient + nightDirect, dayAmbient + dayDirect, dayFactor);
@@ -2018,37 +2018,30 @@ void main() {
                 float baseType = floor(floraType);
                 float succession = fract(floraType) * 3.0; // 0=pioneer, 1=intermediate, 2=climax
 
-                // Rich color palette by vegetation type
+                // Rich saturated color palette — boosted greens for visibility
                 vec3 vegColor;
-                vec3 highlightCol; // sunlit leaf tips
+                vec3 highlightCol;
                 if (baseType < 0.5) {
-                    // Strand: golden-green coastal grass
-                    vegColor = vec3(0.5, 0.65, 0.3);
-                    highlightCol = vec3(0.7, 0.8, 0.4);
+                    vegColor = vec3(0.45, 0.7, 0.25);       // strand: bright lime
+                    highlightCol = vec3(0.65, 0.85, 0.35);
                 } else if (baseType < 1.5) {
-                    // Mangrove: dark green-brown, dense
-                    vegColor = vec3(0.1, 0.3, 0.12);
-                    highlightCol = vec3(0.15, 0.4, 0.18);
+                    vegColor = vec3(0.08, 0.4, 0.12);        // mangrove: rich dark green
+                    highlightCol = vec3(0.15, 0.55, 0.2);
                 } else if (baseType < 2.5) {
-                    // Wetland: bright green with water reflection
-                    vegColor = vec3(0.15, 0.5, 0.25);
-                    highlightCol = vec3(0.2, 0.6, 0.35);
+                    vegColor = vec3(0.12, 0.55, 0.22);       // wetland: emerald
+                    highlightCol = vec3(0.2, 0.7, 0.3);
                 } else if (baseType < 3.5) {
-                    // Rainforest: deep saturated green, multiple layers
-                    vegColor = vec3(0.04, 0.28, 0.03);
-                    highlightCol = vec3(0.1, 0.45, 0.08);
+                    vegColor = vec3(0.03, 0.35, 0.04);       // rainforest: deep lush green
+                    highlightCol = vec3(0.1, 0.55, 0.1);
                 } else if (baseType < 4.5) {
-                    // Cloud forest: misty blue-green, moss-covered
-                    vegColor = vec3(0.08, 0.35, 0.18);
-                    highlightCol = vec3(0.15, 0.5, 0.3);
+                    vegColor = vec3(0.06, 0.42, 0.15);       // cloud forest: jade green
+                    highlightCol = vec3(0.15, 0.6, 0.25);
                 } else if (floraType > 5.3) {
-                    // Invasive species: yellowish-green, aggressive
-                    vegColor = vec3(0.35, 0.5, 0.1);
-                    highlightCol = vec3(0.5, 0.6, 0.15);
+                    vegColor = vec3(0.4, 0.55, 0.08);        // invasive: yellow-green
+                    highlightCol = vec3(0.55, 0.65, 0.12);
                 } else {
-                    // Scrub: olive-brown
-                    vegColor = vec3(0.4, 0.4, 0.18);
-                    highlightCol = vec3(0.55, 0.5, 0.25);
+                    vegColor = vec3(0.35, 0.42, 0.15);       // scrub: olive with more green
+                    highlightCol = vec3(0.5, 0.55, 0.22);
                 }
 
                 // ── Multi-scale canopy texture ──
