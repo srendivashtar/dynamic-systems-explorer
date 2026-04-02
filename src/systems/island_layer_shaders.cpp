@@ -1817,11 +1817,21 @@ void main() {
             float depth = -elev;
             float sst = oceanSfc.a;
 
-            // Base water color from depth
-            vec3 deepBlue = vec3(0.02, 0.05, 0.15);
-            vec3 shallowTurq = vec3(0.1, 0.5, 0.6);
-            float depthT = clamp(depth / 200.0, 0.0, 1.0);
-            color = mix(shallowTurq, deepBlue, depthT);
+            // Multi-band water color from depth — more variation
+            vec3 reefFlat = vec3(0.15, 0.65, 0.7);     // very shallow: bright turquoise
+            vec3 shelfEdge = vec3(0.05, 0.35, 0.55);   // shelf edge: medium blue
+            vec3 openOcean = vec3(0.02, 0.12, 0.35);   // open ocean: deep blue
+            vec3 abyss = vec3(0.01, 0.03, 0.1);        // deep: near black
+
+            if (depth < 10.0) {
+                color = mix(reefFlat, shelfEdge, depth / 10.0);
+            } else if (depth < 50.0) {
+                color = mix(shelfEdge, openOcean, (depth - 10.0) / 40.0);
+            } else if (depth < 500.0) {
+                color = mix(openOcean, abyss, (depth - 50.0) / 450.0);
+            } else {
+                color = abyss;
+            }
 
             // ── Detailed reef and seabed rendering ─────────────
             if (depth < 20.0) {
