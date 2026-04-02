@@ -1423,13 +1423,15 @@ uniform sampler2D u_flora;          // flora layer (density, type, canopy, healt
 uniform float u_dt;
 uniform int u_tick;
 
-const float RAIN_INPUT_RATE    = 0.002;   // moisture gain per unit humidity
-const float EVAPOTRANSP_BASE   = 0.0003;  // base evaporation rate
-const float EVAPOTRANSP_FLORA  = 0.001;   // additional evapotranspiration from flora
-const float DECOMPOSITION_RATE = 0.0001;  // nutrient gain from decomposition
-const float FLORA_UPTAKE_RATE  = 0.0005;  // nutrient removal by flora
-const float LEACH_BASE         = 0.001;   // nutrient leaching rate when no vegetation
-const float EROSION_COEFF      = 0.0003;  // base erosion coefficient
+uniform float u_precip_threshold;
+
+const float RAIN_INPUT_RATE    = 0.05;    // much higher: moisture gain per unit humidity above threshold
+const float EVAPOTRANSP_BASE   = 0.0001;  // reduced: let moisture accumulate
+const float EVAPOTRANSP_FLORA  = 0.0003;  // reduced
+const float DECOMPOSITION_RATE = 0.001;   // faster decomposition for faster nutrient cycling
+const float FLORA_UPTAKE_RATE  = 0.0005;
+const float LEACH_BASE         = 0.001;
+const float EROSION_COEFF      = 0.001;   // increased for visible erosion
 const float ROOT_FACTOR        = 3.0;     // flora root erosion resistance multiplier
 const float SEDIMENT_TRANSPORT = 0.4;     // fraction of sediment moved downslope per tick
 const float ADVECT_SPEED       = 0.5;     // moisture downslope advection strength
@@ -1457,10 +1459,10 @@ void main() {
     float erosion   = prev.b;
     float sediment  = prev.a;
 
-    // Initialize on first tick
+    // Initialize on first tick — start with moisture so flora can grow immediately
     if (u_tick == 0) {
-        moisture  = 0.3;
-        nutrients = 0.2;
+        moisture  = 0.5;   // tropical island starts wet
+        nutrients = 0.3;   // decent initial nutrients
         erosion   = 0.0;
         sediment  = 0.0;
     }
@@ -1468,18 +1470,24 @@ void main() {
     // Read atmosphere surface: humidity (channel b) acts as rain proxy
     vec4 atmo = texture(u_atmo_surface, uv);
     float humidity = atmo.b;
+    float windSpeed = length(atmo.rg);
 
     // Read flora (may be zero if not yet active)
     vec4 floraData = texture(u_flora, uv);
-    float floraDensity = max(floraData.r, 0.0); // density channel, gracefully handle zero
+    float floraDensity = max(floraData.r, 0.0);
 
     // ── Moisture ──
 
-    // Input from rain: proportional to atmospheric humidity above terrain
-    float rain = RAIN_INPUT_RATE * max(humidity - 0.5, 0.0) * u_dt;
-    moisture += rain;
+    // Rain: any humidity above threshold produces rainfall
+    // Stronger rain on windward slopes (orographic)
+    float slopeVal = slope(px);
+    float orographicBoost = 1.0 + slopeVal * windSpeed * 0.5;
+    float rainAmount = RAIN_INPUT_RATE * max(humidity - u_precip_threshold + 0.2, 0.0) * orographicBoost;
+    // Also add baseline tropical moisture from ambient humidity
+    rainAmount += 0.001 * humidity;
+    moisture += rainAmount * u_dt;
 
-    // Evapotranspiration: base evaporation + flora contribution
+    // Evapotranspiration
     float evapotransp = (EVAPOTRANSP_BASE + EVAPOTRANSP_FLORA * floraDensity) * u_dt;
     moisture -= evapotransp;
 
@@ -1494,8 +1502,11 @@ void main() {
     float gradY = (eU - eD) / (2.0 * dx);
 
     // Flow velocity (negative gradient = downhill direction)
-    float flowU = -ADVECT_SPEED * gradX;
-    float flowV = -ADVECT_SPEED * gradY;
+    // Clamp gradient to prevent extreme advection on steep terrain
+    float clampedGradX = clamp(gradX, -0.1, 0.1);
+    float clampedGradY = clamp(gradY, -0.1, 0.1);
+    float flowU = -ADVECT_SPEED * clampedGradX;
+    float flowV = -ADVECT_SPEED * clampedGradY;
 
     // Upwind advection: pick donor cell based on flow direction
     float moistL = texture(u_soil_prev, uv - vec2(texel.x, 0)).r;
@@ -1520,6 +1531,7 @@ void main() {
         : flowV * (moisture - moistU) / dx;
 
     moisture += (fluxX + fluxY) * u_dt;
+    moisture = clamp(moisture, 0.0, 1.0);
 
     // ── Nutrients ──
 
@@ -1538,9 +1550,8 @@ void main() {
     // ── Erosion ──
 
     // Erosion proportional to slope * rainfall * inverse root resistance
-    float slopeVal = slope(px);
     float rootResistance = 1.0 / (1.0 + ROOT_FACTOR * floraDensity);
-    float newErosion = EROSION_COEFF * slopeVal * rain * rootResistance * u_dt;
+    float newErosion = EROSION_COEFF * slopeVal * rainAmount * rootResistance * u_dt;
     erosion += newErosion;
 
     // ── Sediment ──
@@ -1597,12 +1608,12 @@ const float TYPE_RAINFOREST   = 3.0;
 const float TYPE_CLOUD_FOREST = 4.0;
 const float TYPE_SCRUB        = 5.0;
 
-const float MAX_GROWTH_RATE  = 0.003;  // base logistic growth rate
-const float DROUGHT_DAMAGE   = 0.002;  // health loss per tick from low moisture
-const float WIND_DAMAGE      = 0.001;  // health loss from extreme wind
-const float FLOOD_DAMAGE     = 0.001;  // health loss from excessive moisture
-const float HEALTH_REGEN     = 0.001;  // base health recovery
-const float MORTALITY_THRESHOLD = 0.1; // health below which density declines
+const float MAX_GROWTH_RATE  = 0.01;   // faster growth for visible results
+const float DROUGHT_DAMAGE   = 0.001;  // health loss from low moisture
+const float WIND_DAMAGE      = 0.001;
+const float FLOOD_DAMAGE     = 0.001;
+const float HEALTH_REGEN     = 0.005;  // faster health recovery
+const float MORTALITY_THRESHOLD = 0.05;
 
 // Simple hash for sunlight noise (prefixed to avoid redefinition)
 float floraHash(vec2 p) {
@@ -1631,18 +1642,22 @@ void main() {
     float canopyHeight = prev.b;
     float health       = prev.a;
 
-    // Initialize on first tick
+    // Initialize on first tick — pre-seed with tropical vegetation
     if (u_tick == 0) {
-        density      = 0.1;
-        vegType      = TYPE_SCRUB;
-        canopyHeight = 0.5;
-        health       = 0.8;
+        density      = 0.3 + 0.3 * floraHash(uv * 20.0); // start with varied vegetation
+        health       = 0.9;
+        canopyHeight = 0.3;
+        // Initial type from elevation
+        if (elev < 10.0) vegType = TYPE_STRAND;
+        else if (elev < 100.0) vegType = TYPE_RAINFOREST;
+        else if (elev < 800.0) vegType = TYPE_RAINFOREST;
+        else vegType = TYPE_CLOUD_FOREST;
     }
 
     // Read soil: moisture (r), nutrients (g)
     vec4 soilData = texture(u_soil, uv);
-    float soilMoisture  = soilData.r;
-    float soilNutrients = soilData.g;
+    float soilMoisture  = max(soilData.r, 0.1); // ensure minimum moisture for tropical island
+    float soilNutrients = max(soilData.g, 0.05); // minimum nutrients
 
     // Read atmosphere: wind (rg), humidity (b)
     vec4 atmo = texture(u_atmo_surface, uv);
@@ -1669,7 +1684,10 @@ void main() {
     sunlight *= 0.9 + 0.2 * floraHash(uv * 50.0);
 
     // ── Growth rate ──
-    float growthRate = MAX_GROWTH_RATE * soilMoisture * soilNutrients * sunlight;
+    // Use saturating functions so growth isn't killed by low values of any single factor
+    float moistureFactor = soilMoisture / (soilMoisture + 0.1);  // half-max at 0.1
+    float nutrientFactor = soilNutrients / (soilNutrients + 0.05); // half-max at 0.05
+    float growthRate = MAX_GROWTH_RATE * moistureFactor * nutrientFactor * sunlight;
 
     // ── Determine vegetation type by strongest growth condition ──
     float scores[6];
