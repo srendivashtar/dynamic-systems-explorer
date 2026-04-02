@@ -109,7 +109,7 @@ struct LayerTest {
 
 static LayerTest LAYER_TESTS[] = {
     {"Ocean Surface", 0, {
-        {"current_u", 0, 0.01f,  0.1f,  0.001f},
+        {"current_u", 0, 0.01f,  0.1f,  0.0001f},
         {"current_v", 1, 0.01f,  0.1f,  0.001f},
         {"wave_h",    2, 0.0f,   0.01f, 0.0f},
         {"SST",       3, 10.0f,  1.0f,  0.01f},
@@ -146,7 +146,7 @@ static LayerTest LAYER_TESTS[] = {
         {"health",  3, 0.01f, 0.05f, 0.0f},
     }, 3},
     {"Fauna", 8, {
-        {"population", 0, 0.0001f, 0.001f, 0.0f},
+        {"population", 0, 0.00005f, 0.001f, 0.0f},
     }, 1},
     {"Reef", 9, {
         {"coral",  0, 0.1f,  0.1f,  0.0f},

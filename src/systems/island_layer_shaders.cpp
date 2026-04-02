@@ -259,7 +259,7 @@ uniform float u_ocean_friction;
 
 const float GRAVITY = 0.1;
 const float CORIOLIS = 0.00005;
-const float WIND_DRAG = 0.003;
+const float WIND_DRAG = 0.01;     // increased from 0.003 — wind changes should visibly affect currents
 const float PI = 3.14159265;
 
 // Diurnal cycle: returns solar factor 0-1 (0=midnight, 1=noon)
@@ -292,11 +292,10 @@ void main() {
     float h = prev.b;
     float sst = prev.a;
 
-    // Initialize SST with latitude-like gradient on first tick
+    // Initialize SST with thermocline structure
     if (u_tick == 0) {
-        sst = 26.0 + 4.0 * (1.0 - abs(uv.y - 0.5) * 2.0); // 26-30C, warmest at center
-        // Shallow water is warmer
-        if (depth < 50.0) sst += 1.0;
+        float initDepthCooling = 25.0 * (1.0 - exp(-depth * 0.003));
+        sst = 29.0 - initDepthCooling - abs(uv.y - 0.5) * 6.0;
     }
 
     vec2 texel = vec2(1.0 / float(u_grid_res));
@@ -363,24 +362,27 @@ void main() {
     h = clamp(h, -10.0, 10.0);
 
     // SST evolution with diurnal cycle
-    // Equilibrium: SST relaxes toward a baseline that varies with depth and latitude
-    float baseSST = 28.0 - abs(uv.y - 0.5) * 8.0; // warmer at center
-    if (depth < 50.0) baseSST += 1.5; // shallow water is warmer
+    // Deep water is COLD (thermocline), shallow water is WARM (solar heated)
+    // Typical tropical ocean: 29C surface, 4C at 1000m
+    float depthCooling = 25.0 * (1.0 - exp(-depth * 0.003)); // exponential thermocline
+    float baseSST = 29.0 - depthCooling; // 29C at surface, ~4C at 1000m+
+    // Latitude variation
+    baseSST -= abs(uv.y - 0.5) * 6.0;
 
-    // Diurnal perturbation around equilibrium
+    // Diurnal perturbation — stronger in shallow water
     float depthFactor = 1.0 / (1.0 + depth * 0.01);
-    float diurnalSwing = 2.0 * u_solar_intensity * depthFactor; // degrees of day/night variation
-    float targetSST = baseSST + diurnalSwing * (solar - 0.5); // above base during day, below at night
-    // Wind cooling reduces target
-    targetSST -= 0.5 * windSpeed * depthFactor;
+    float diurnalSwing = 2.5 * u_solar_intensity * depthFactor;
+    float targetSST = baseSST + diurnalSwing * (solar - 0.5);
+    // Wind cooling
+    targetSST -= 0.3 * windSpeed * depthFactor;
 
-    // Relax toward target — fast enough to see change, slow enough to not snap
-    sst = mix(sst, targetSST, 0.01);
+    // Faster relaxation so temperature structure establishes quickly
+    sst = mix(sst, targetSST, 0.05);
 
-    // Advective SST diffusion from neighbors
+    // SST diffusion from neighbors (gentle)
     float sstAvg = (sstL + sstR + sstD + sstU) * 0.25;
-    sst = mix(sst, sstAvg, 0.005);
-    sst = clamp(sst, 15.0, 35.0);
+    sst = mix(sst, sstAvg, 0.002);
+    sst = clamp(sst, 2.0, 35.0);
 
     // === BACKGROUND CURRENT FORCING ===
     // Gentle body force — NOT a direct velocity relaxation.
@@ -389,13 +391,15 @@ void main() {
     u += (u_bg_current.x - u) * bgAccel * u_dt;
     v += (u_bg_current.y - v) * bgAccel * u_dt;
 
-    // Boundary inflow: strong only at the outer ring
+    // Boundary inflow: strong only at the very outer ring
     float distFromCenter = length(uv - vec2(0.5));
-    if (distFromCenter > 0.42) {
-        float t = smoothstep(0.42, 0.5, distFromCenter);
+    if (distFromCenter > 0.45) {
+        float t = smoothstep(0.45, 0.5, distFromCenter);
         u = mix(u, u_bg_current.x, t * t * 0.5);
         v = mix(v, u_bg_current.y, t * t * 0.5);
-        sst = mix(sst, 27.0, t * 0.05);
+        // Boundary SST respects thermocline — don't force uniform 27C
+        float bndSST = 29.0 - 25.0 * (1.0 - exp(-depth * 0.003));
+        sst = mix(sst, bndSST, t * 0.03);
     }
 
     imageStore(outTex, px, vec4(u, v, h, sst));
@@ -1433,8 +1437,8 @@ const float FLORA_UPTAKE_RATE  = 0.0005;
 const float LEACH_BASE         = 0.001;
 const float EROSION_COEFF      = 0.001;   // increased for visible erosion
 const float ROOT_FACTOR        = 3.0;     // flora root erosion resistance multiplier
-const float SEDIMENT_TRANSPORT = 0.4;     // fraction of sediment moved downslope per tick
-const float ADVECT_SPEED       = 0.5;     // moisture downslope advection strength
+const float SEDIMENT_TRANSPORT = 0.4;
+const float ADVECT_SPEED       = 0.02;    // reduced from 0.5 — was draining moisture off island
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -1478,13 +1482,15 @@ void main() {
 
     // ── Moisture ──
 
-    // Rain: any humidity above threshold produces rainfall
-    // Stronger rain on windward slopes (orographic)
+    // Rain: tropical islands receive constant background precipitation
+    // plus orographic enhancement and humidity-driven pulses
     float slopeVal = slope(px);
     float orographicBoost = 1.0 + slopeVal * windSpeed * 0.5;
-    float rainAmount = RAIN_INPUT_RATE * max(humidity - u_precip_threshold + 0.2, 0.0) * orographicBoost;
-    // Also add baseline tropical moisture from ambient humidity
-    rainAmount += 0.001 * humidity;
+    // Background tropical rain (always some, even in "dry" conditions)
+    float bgRain = 0.005;
+    // Humidity-driven rain (above adjusted threshold)
+    float humidRain = RAIN_INPUT_RATE * max(humidity - u_precip_threshold + 0.3, 0.0) * orographicBoost;
+    float rainAmount = bgRain + humidRain;
     moisture += rainAmount * u_dt;
 
     // Evapotranspiration
