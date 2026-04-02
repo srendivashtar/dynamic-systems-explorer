@@ -134,7 +134,8 @@ private:
 
     // Display
     DisplayMode m_displayMode = DisplayMode::Terrain;
-    GLuint m_displayTex = 0;  // the texture getTexture() returns
+    int m_displayChannel = 0; // which channel to visualize (0-4, 0=default/composite)
+    GLuint m_displayTex = 0;
     ColormapManager m_colormap;
     bool m_colormapReady = false;
     bool m_showContours = false;

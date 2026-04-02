@@ -964,6 +964,8 @@ uniform ivec2 u_resolution;
 uniform vec2 u_center;
 uniform float u_zoom;
 uniform int u_tick;
+uniform int u_channel;       // 0=composite, 1=R, 2=G, 3=B, 4=A
+uniform vec2 u_norm_range;   // min/max for colormap normalization
 
 // ── Hash noise for LIC ────────────────────────────────────────
 float licHash(vec2 p) {
@@ -1082,24 +1084,38 @@ void main() {
         }
     } else {
         vec4 layerData = texture(u_layer, uv);
-        float value = getScalarValue(u_display_mode, layerData);
+        float value;
+
+        if (u_channel == 0) {
+            // Composite view: use the default per-layer visualization
+            value = getScalarValue(u_display_mode, layerData);
+        } else {
+            // Direct channel view: read specific RGBA channel and normalize
+            float raw;
+            if (u_channel == 1) raw = layerData.r;
+            else if (u_channel == 2) raw = layerData.g;
+            else if (u_channel == 3) raw = layerData.b;
+            else raw = layerData.a;
+            // Normalize using the provided range
+            value = clamp((raw - u_norm_range.x) / max(u_norm_range.y - u_norm_range.x, 0.0001), 0.0, 1.0);
+        }
+
         color = texture(u_colormap, value);
 
-        // Apply LIC for velocity layers — streaks show flow direction
-        if (isVelocityLayer(u_display_mode)) {
+        // Apply LIC for velocity layers in composite mode (channels 0)
+        // Also apply for individual velocity channels (1=U, 2=V)
+        bool useLIC = isVelocityLayer(u_display_mode) && (u_channel == 0 || u_channel == 1 || u_channel == 2);
+        if (useLIC) {
             vec2 vel = layerData.rg;
             float speed = length(vel);
             float pixelSize = 1.0 / (float(u_grid_res) * u_zoom);
 
             float lic = computeLIC(uv, vel, pixelSize);
 
-            // Modulate color by LIC: streaks darken/brighten the colormap
-            // Stronger effect where flow is faster
             float licStrength = clamp(speed * 2.0, 0.0, 0.8);
             float licMod = mix(1.0, lic * 1.5 + 0.25, licStrength);
             color.rgb *= licMod;
 
-            // Also add speed to brightness so stagnant areas are dimmer
             float speedBright = clamp(speed * 0.5, 0.05, 1.0);
             color.rgb *= mix(0.3, 1.0, speedBright);
         }

@@ -5,6 +5,50 @@
 #include <algorithm>
 #include <cmath>
 
+// ── Channel names per layer (index 0 = composite/default view) ─
+
+struct ChannelInfo {
+    const char* name;
+    float normMin, normMax; // value range for colormap mapping
+};
+
+// 5 entries per layer: [0]=composite, [1]=R, [2]=G, [3]=B, [4]=A
+static const ChannelInfo LAYER_CHANNELS[][5] = {
+    // OceanSurface
+    {{"Flow + SST", 0,1}, {"Current U (m/s)", -1, 1}, {"Current V (m/s)", -1, 1},
+     {"Wave Height (m)", -5, 5}, {"SST (C)", 15, 35}},
+    // OceanMid
+    {{"Temperature", 0,1}, {"Current U (m/s)", -0.01, 0.01}, {"Current V (m/s)", -0.01, 0.01},
+     {"Temperature (C)", 0, 25}, {"Salinity (PSU)", 30, 36}},
+    // OceanDeep
+    {{"Sediment + Flow", 0,1}, {"Current U (m/s)", -0.01, 0.01}, {"Current V (m/s)", -0.01, 0.01},
+     {"Sediment Load", 0, 0.01}, {"Temperature (C)", 0, 5}},
+    // AtmoSurface
+    {{"Humidity + Wind", 0,1}, {"Wind U (m/s)", -10, 10}, {"Wind V (m/s)", -10, 10},
+     {"Humidity", 0, 1}, {"Pressure (hPa)", 1000, 1025}},
+    // AtmoMid
+    {{"Cloud Cover", 0,1}, {"Wind U (m/s)", -10, 10}, {"Wind V (m/s)", -10, 10},
+     {"Moisture", 0, 1}, {"Cloud Density", 0, 1}},
+    // AtmoUpper
+    {{"Pressure Systems", 0,1}, {"Wind U (m/s)", -10, 10}, {"Wind V (m/s)", -10, 10},
+     {"Pressure (hPa)", 495, 505}, {"Temperature (C)", -25, -15}},
+    // Soil
+    {{"Moisture", 0,1}, {"Moisture", 0, 1}, {"Nutrients", 0, 0.5},
+     {"Erosion Depth", 0, 0.1}, {"Sediment", 0, 0.1}},
+    // Flora
+    {{"Density", 0,1}, {"Density", 0, 1}, {"Type (0-5)", 0, 5},
+     {"Canopy Height", 0, 1}, {"Health", 0, 1}},
+    // Fauna
+    {{"Population", 0,1}, {"Population", 0, 0.1}, {"Species Mix", 0, 1},
+     {"Migration Dir", -1, 1}, {"Stress", 0, 1}},
+    // Reef
+    {{"Reef Health", 0,1}, {"Coral Cover", 0, 1}, {"Algae Cover", 0, 1},
+     {"Invertebrate Density", 0, 1}, {"Reef Health", 0, 1}},
+    // Pelagic
+    {{"Visitor Density", 0,1}, {"Density", 0, 1}, {"Species Group (0-3)", 0, 3},
+     {"Migration Dir", -1, 1}, {"Feeding Activity", 0, 1}},
+};
+
 // ── Layer definitions (data-driven) ───────────────────────────
 
 static SimulationLayer makeLayer(LayerId id, const char* name, int interval,
@@ -444,6 +488,16 @@ void IslandSimulator::compositeDisplay(int w, int h) {
     glUniform2f(glGetUniformLocation(m_compositeProgram, "u_center"), (float)m_centerX, (float)m_centerY);
     glUniform1f(glGetUniformLocation(m_compositeProgram, "u_zoom"), (float)m_zoom);
     glUniform1i(glGetUniformLocation(m_compositeProgram, "u_tick"), m_tick);
+    glUniform1i(glGetUniformLocation(m_compositeProgram, "u_channel"), m_displayChannel);
+
+    // Pass normalization range for the selected channel
+    int modeIdx = (int)m_displayMode;
+    if (modeIdx > 0 && modeIdx <= NUM_LAYERS && m_displayChannel > 0) {
+        auto& ch = LAYER_CHANNELS[modeIdx - 1][m_displayChannel];
+        glUniform2f(glGetUniformLocation(m_compositeProgram, "u_norm_range"), ch.normMin, ch.normMax);
+    } else {
+        glUniform2f(glGetUniformLocation(m_compositeProgram, "u_norm_range"), 0.0f, 1.0f);
+    }
 
     glDispatchCompute((w + 15) / 16, (h + 15) / 16, 1);
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
@@ -546,13 +600,28 @@ void IslandSimulator::drawCustomUI() {
             // Phase 1: only terrain, ocean surface, atmo surface are meaningful
             if (ImGui::Selectable(DISPLAY_MODE_NAMES[i], i == mode)) {
                 m_displayMode = (DisplayMode)i;
-                // Switch colormap to layer default
+                m_displayChannel = 0; // reset to composite view
                 if (i > 0 && i <= NUM_LAYERS) {
                     m_colormap.select(m_layers[i - 1].default_colormap);
                 }
             }
         }
         ImGui::EndCombo();
+    }
+
+    // Channel selector (only for dynamic layers, not terrain)
+    if (mode > 0 && mode <= NUM_LAYERS) {
+        int layerIdx = mode - 1;
+        const char* currentChannel = LAYER_CHANNELS[layerIdx][m_displayChannel].name;
+        if (ImGui::BeginCombo("Channel", currentChannel)) {
+            for (int c = 0; c < 5; c++) {
+                bool selected = (c == m_displayChannel);
+                if (ImGui::Selectable(LAYER_CHANNELS[layerIdx][c].name, selected)) {
+                    m_displayChannel = c;
+                }
+            }
+            ImGui::EndCombo();
+        }
     }
 
     // Simulation controls
