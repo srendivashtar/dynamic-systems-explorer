@@ -1274,9 +1274,20 @@ RayHit marchRay(vec3 ro, vec3 rd) {
     hit.hitWater = false;
     hit.dist = 0.0;
 
-    float tMax = 5.0;     // max ray distance
-    float dt = 0.003;     // step size (small for accuracy)
+    float tMax = 8.0;     // max ray distance
+    float dt = 0.01;     // larger initial step (refined when close)
     float t = 0.0;
+
+    // Skip ahead to near the domain bounding box to save steps
+    // Domain is [-0.5, 0.5] in XZ, [-.2, .2] in Y approximately
+    // Intersect ray with a sphere of radius 0.8 centered at origin
+    float b = dot(ro, rd);
+    float c = dot(ro, ro) - 0.8 * 0.8;
+    float disc = b * b - c;
+    if (disc > 0.0) {
+        float tSkip = -b - sqrt(disc);
+        if (tSkip > 0.0) t = tSkip * 0.9; // start just before bounding sphere
+    }
 
     for (int i = 0; i < 300; i++) {
         vec3 p = ro + rd * t;
@@ -1358,7 +1369,8 @@ void main() {
         float fov = 0.8; // field of view (radians-ish)
         vec2 screenUV = vec2(float(px.x) / float(u_resolution.x) - 0.5,
                              float(px.y) / float(u_resolution.y) - 0.5);
-        vec3 rd = normalize(forward + right * screenUV.x * aspect * fov - up * screenUV.y * fov);
+        // Flip Y: ImGui image is drawn with UV (0,1)→(1,0) so pixel Y=0 is bottom
+        vec3 rd = normalize(forward + right * screenUV.x * aspect * fov + up * screenUV.y * fov);
 
         // Ray march
         RayHit hit = marchRay(camPos, rd);
@@ -1430,7 +1442,8 @@ void main() {
             }
 
             // Specular highlight
-            vec3 halfDir = normalize(sunDir + normalize(camPos - (hit.uv.x - 0.5, hit.height, hit.uv.y - 0.5)));
+            vec3 hitWorldPos = vec3(hit.uv.x - 0.5, hit.height, hit.uv.y - 0.5);
+            vec3 halfDir = normalize(sunDir + normalize(camPos - hitWorldPos));
             float spec = pow(max(dot(vec3(0,1,0), halfDir), 0.0), 128.0);
             color += vec3(1.0, 0.95, 0.85) * spec * 0.5;
 
