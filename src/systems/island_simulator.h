@@ -117,8 +117,14 @@ private:
     float m_peakHeight = 800.0f;
     float m_reefWidth = 0.1f;
     float m_bayDepth = 0.2f;
-    float m_currentDir = 225.0f;   // ocean current direction in degrees (225 = from SW)
-    float m_currentSpeed = 0.5f;   // background ocean current speed (m/s)
+    float m_currentDir = 225.0f;
+    float m_currentSpeed = 0.5f;
+    float m_tradeWindSpeed = 5.0f;
+    float m_solarIntensity = 1.0f;
+    float m_evapRate = 1.0f;
+    float m_oceanFriction = 0.02f;
+    float m_atmoFriction = 0.05f;
+    float m_precipThreshold = 0.7f;
 
     // Layers
     std::array<SimulationLayer, NUM_LAYERS> m_layers;

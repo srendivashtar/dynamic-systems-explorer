@@ -171,10 +171,11 @@ uniform sampler2D u_ocean_prev;   // previous ocean surface state
 uniform sampler2D u_atmo_surface; // atmosphere surface (wind)
 uniform float u_dt;               // physical timestep in seconds
 uniform int u_tick;
-uniform vec2 u_bg_current;       // background current velocity (m/s), from current_dir param
+uniform vec2 u_bg_current;
+uniform float u_solar_intensity;
+uniform float u_ocean_friction;
 
-const float GRAVITY = 0.1;         // reduced — full gravity with dt=60s is unstable, this gives gentle height response
-const float FRICTION = 0.02;       // stronger friction for stability
+const float GRAVITY = 0.1;
 const float CORIOLIS = 0.00005;
 const float WIND_DRAG = 0.003;
 const float PI = 3.14159265;
@@ -252,11 +253,11 @@ void main() {
     float thermalU = -0.001 * (sstR - sstL) / (2.0 * dx);
     float thermalV = -0.001 * (sstU - sstD) / (2.0 * dx);
 
-    // Momentum update
-    float du = (-GRAVITY * dhdx + stressU + thermalU - FRICTION * u + CORIOLIS * v) * u_dt;
-    float dv = (-GRAVITY * dhdy + stressV + thermalV - FRICTION * v - CORIOLIS * u) * u_dt;
+    // Momentum update (friction from uniform)
+    float du = (-GRAVITY * dhdx + stressU + thermalU - u_ocean_friction * u + CORIOLIS * v) * u_dt;
+    float dv = (-GRAVITY * dhdy + stressV + thermalV - u_ocean_friction * v - CORIOLIS * u) * u_dt;
 
-    float damping = 1.0 / (1.0 + FRICTION * u_dt);
+    float damping = 1.0 / (1.0 + u_ocean_friction * u_dt);
     u = (u + du) * damping;
     v = (v + dv) * damping;
 
@@ -279,11 +280,10 @@ void main() {
     h *= 0.95; // strong damping to prevent blowup
     h = clamp(h, -10.0, 10.0);
 
-    // SST evolution with diurnal cycle
-    // Solar heating during day, radiative cooling at night
-    float solarHeating = 0.0015 * solar;  // daytime heating
-    float nightCooling = 0.0005 * (1.0 - solar); // nighttime radiative cooling
-    float evapCooling = 0.0003 * windSpeed; // wind-driven evaporative cooling
+    // SST evolution with diurnal cycle (scaled by solar_intensity uniform)
+    float solarHeating = 0.0015 * solar * u_solar_intensity;
+    float nightCooling = 0.0005 * (1.0 - solar) * u_solar_intensity;
+    float evapCooling = 0.0003 * windSpeed;
     // Shallow water heats/cools faster
     float depthFactor = 1.0 / (1.0 + depth * 0.01);
     sst += (solarHeating - nightCooling - evapCooling) * depthFactor * u_dt;
@@ -321,14 +321,16 @@ uniform sampler2D u_ocean_surface; // ocean surface (for SST -> evaporation)
 uniform float u_dt;
 uniform int u_tick;
 
-const float PRESSURE_SPEED = 0.5;   // reduced from 50 — CFL requires PRESSURE_SPEED * dt / dx < 1
-const float FRICTION = 0.05;        // stronger friction for stability
-const float CORIOLIS = 0.00005;
-const float EVAP_RATE = 0.00002;
-const float PRECIP_THRESHOLD = 0.7;
-const float PI = 3.14159265;
+uniform float u_trade_wind_speed;
+uniform float u_solar_intensity;
+uniform float u_evap_rate;
+uniform float u_atmo_friction;
+uniform float u_precip_threshold;
 
-const vec2 TRADE_WIND = vec2(-5.0, 1.0);
+const float PRESSURE_SPEED = 0.5;
+const float CORIOLIS = 0.00005;
+const float BASE_EVAP = 0.00002;
+const float PI = 3.14159265;
 
 // Diurnal cycle
 float solarFactor(int tick) {
@@ -351,6 +353,9 @@ void main() {
     float humidity = prev.b;
     float pressure = prev.a;
 
+    // Trade wind from uniform (easterly + slight northward)
+    vec2 TRADE_WIND = vec2(-u_trade_wind_speed, u_trade_wind_speed * 0.2);
+
     // Initialize on first tick
     if (u_tick == 0) {
         windU = TRADE_WIND.x;
@@ -365,8 +370,8 @@ void main() {
     vec4 ocean = texture(u_ocean_surface, uv);
     float sst = ocean.a;
 
-    // Land heats fast during day, cools fast at night. Ocean is stable.
-    float landTemp = 25.0 + 15.0 * solar; // 25C night, 40C noon
+    // Land heats fast during day, cools fast at night. Scaled by solar_intensity.
+    float landTemp = 25.0 + 15.0 * solar * u_solar_intensity;
     float oceanTemp = max(sst, 26.0);     // SST, at least 26C
     float localTemp = (elev >= 0.0) ? landTemp - elev * 0.006 : oceanTemp; // lapse rate on land
 
@@ -386,9 +391,9 @@ void main() {
     // Use implicit friction for stability: u_new = (u_old + forcing*dt) / (1 + friction*dt)
     float forcingU = -dpdx * PRESSURE_SPEED + CORIOLIS * windV;
     float forcingV = -dpdy * PRESSURE_SPEED - CORIOLIS * windU;
-    float frictionDamp = 1.0 / (1.0 + FRICTION * u_dt);
-    windU = (windU + forcingU * u_dt + FRICTION * TRADE_WIND.x * u_dt) * frictionDamp;
-    windV = (windV + forcingV * u_dt + FRICTION * TRADE_WIND.y * u_dt) * frictionDamp;
+    float frictionDamp = 1.0 / (1.0 + u_atmo_friction * u_dt);
+    windU = (windU + forcingU * u_dt + u_atmo_friction * TRADE_WIND.x * u_dt) * frictionDamp;
+    windV = (windV + forcingV * u_dt + u_atmo_friction * TRADE_WIND.y * u_dt) * frictionDamp;
 
     // Orographic forcing
     if (elev > 0.0) {
@@ -403,18 +408,17 @@ void main() {
         humidity -= liftFactor * u_dt;
     }
 
-    // Evaporation from ocean (stronger during day with solar heating)
+    // Evaporation from ocean (scaled by evap_rate uniform)
     if (elev < 0.0) {
         float windSpeed = length(vec2(windU, windV));
-        float evap = EVAP_RATE * max(sst - 20.0, 0.0) * (windSpeed + 1.0) * (0.5 + 0.5 * solar);
+        float evap = BASE_EVAP * u_evap_rate * max(sst - 20.0, 0.0) * (windSpeed + 1.0) * (0.5 + 0.5 * solar * u_solar_intensity);
         humidity += evap * u_dt;
     }
 
-    // Convective rainfall: humidity above threshold
-    if (humidity > PRECIP_THRESHOLD) {
-        float excess = humidity - PRECIP_THRESHOLD;
-        // Stronger rain over hot land (thermal convection) during day
-        float convFactor = (elev > 0.0) ? (1.0 + 2.0 * solar) : 1.0;
+    // Convective rainfall: threshold from uniform
+    if (humidity > u_precip_threshold) {
+        float excess = humidity - u_precip_threshold;
+        float convFactor = (elev > 0.0) ? (1.0 + 2.0 * solar * u_solar_intensity) : 1.0;
         humidity -= excess * 0.2 * convFactor * u_dt;
     }
 

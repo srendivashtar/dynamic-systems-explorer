@@ -169,9 +169,21 @@ void IslandSimulator::rebuildParams() {
     m_params.push_back({"bay_depth", 0.0, 0.5, 0.2, (double)m_bayDepth,
         "How deeply bays indent the coastline. Higher values create more irregular coasts."});
     m_params.push_back({"current_dir", 0, 360, 225, (double)m_currentDir,
-        "Direction the ocean current comes FROM in degrees. 0=N, 90=E, 180=S, 270=W. Default 225=SW."});
+        "Direction the ocean current comes FROM (degrees). 0=N, 90=E, 180=S, 270=W."});
     m_params.push_back({"current_speed", 0.0, 2.0, 0.5, (double)m_currentSpeed,
-        "Background ocean current speed in m/s. Creates steady flow that the island disrupts."});
+        "Background ocean current speed (m/s). Creates steady flow around the island."});
+    m_params.push_back({"trade_wind", 0.0, 15.0, 5.0, (double)m_tradeWindSpeed,
+        "Trade wind speed (m/s). Drives surface ocean currents and moisture transport. Higher = stronger weather."});
+    m_params.push_back({"solar_intensity", 0.0, 3.0, 1.0, (double)m_solarIntensity,
+        "Solar heating multiplier. 0=permanent night, 1=normal, 3=extreme heating. Drives diurnal cycle strength."});
+    m_params.push_back({"evap_rate", 0.0, 5.0, 1.0, (double)m_evapRate,
+        "Evaporation rate multiplier. Higher = more moisture from ocean, more rain, faster weather."});
+    m_params.push_back({"ocean_friction", 0.001, 0.1, 0.02, (double)m_oceanFriction,
+        "Ocean current friction. Lower = faster currents, more turbulence. Higher = calmer ocean."});
+    m_params.push_back({"atmo_friction", 0.01, 0.2, 0.05, (double)m_atmoFriction,
+        "Atmosphere friction. Lower = wind persists longer, more dynamic. Higher = wind damps quickly."});
+    m_params.push_back({"precip_threshold", 0.3, 1.0, 0.7, (double)m_precipThreshold,
+        "Humidity level that triggers rain. Lower = rain everywhere, higher = only over mountains."});
     m_params.push_back({"ticks_per_frame", 1, 100, 1, (double)m_ticksPerFrame,
         "Simulation speed. Each tick = 60 seconds of simulated time."});
 }
@@ -189,6 +201,12 @@ void IslandSimulator::setParam(const std::string& name, double value) {
     else if (name == "ticks_per_frame") { m_ticksPerFrame = (int)value; }
     else if (name == "current_dir") { m_currentDir = (float)value; }
     else if (name == "current_speed") { m_currentSpeed = (float)value; }
+    else if (name == "trade_wind") { m_tradeWindSpeed = (float)value; }
+    else if (name == "solar_intensity") { m_solarIntensity = (float)value; }
+    else if (name == "evap_rate") { m_evapRate = (float)value; }
+    else if (name == "ocean_friction") { m_oceanFriction = (float)value; }
+    else if (name == "atmo_friction") { m_atmoFriction = (float)value; }
+    else if (name == "precip_threshold") { m_precipThreshold = (float)value; }
 }
 
 void IslandSimulator::reset() {
@@ -450,6 +468,14 @@ void IslandSimulator::dispatchLayer(SimulationLayer& layer) {
 
     glUniform1f(glGetUniformLocation(layer.program, "u_dt"), m_physDt);
     glUniform1i(glGetUniformLocation(layer.program, "u_tick"), m_tick);
+
+    // Forcing parameters (uniforms ignored by shaders that don't declare them)
+    glUniform1f(glGetUniformLocation(layer.program, "u_trade_wind_speed"), m_tradeWindSpeed);
+    glUniform1f(glGetUniformLocation(layer.program, "u_solar_intensity"), m_solarIntensity);
+    glUniform1f(glGetUniformLocation(layer.program, "u_evap_rate"), m_evapRate);
+    glUniform1f(glGetUniformLocation(layer.program, "u_ocean_friction"), m_oceanFriction);
+    glUniform1f(glGetUniformLocation(layer.program, "u_atmo_friction"), m_atmoFriction);
+    glUniform1f(glGetUniformLocation(layer.program, "u_precip_threshold"), m_precipThreshold);
 
     glDispatchCompute((m_gridRes + 15) / 16, (m_gridRes + 15) / 16, 1);
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
