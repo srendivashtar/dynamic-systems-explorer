@@ -92,6 +92,17 @@ public:
 
     void drawCustomUI();
 
+    // Public simulation control for testing
+    void advanceTick();       // run one simulation tick
+    int currentTick() const { return m_tick; }
+    bool isPlaying() const { return m_playing; }
+    void setPlaying(bool p) { m_playing = p; }
+
+    // Layer access for diagnostics
+    GLuint terrainTexture() const { return m_terrainTex; }
+    const std::array<SimulationLayer, NUM_LAYERS>& layers() const { return m_layers; }
+    int gridRes() const { return m_gridRes; }
+
 private:
     // Terrain
     GLuint m_terrainTex = 0;

@@ -172,8 +172,8 @@ uniform sampler2D u_atmo_surface; // atmosphere surface (wind)
 uniform float u_dt;               // physical timestep in seconds
 uniform int u_tick;
 
-const float GRAVITY = 9.81;
-const float FRICTION = 0.002;
+const float GRAVITY = 0.1;         // reduced — full gravity with dt=60s is unstable, this gives gentle height response
+const float FRICTION = 0.02;       // stronger friction for stability
 const float CORIOLIS = 0.00005;
 const float WIND_DRAG = 0.003;
 const float PI = 3.14159265;
@@ -274,8 +274,9 @@ void main() {
     if (eU >= 0.0) vU = 0.0;
 
     float divergence = ((uR - uL) + (vU - vD)) / (2.0 * dx);
-    h -= depth * divergence * u_dt;
-    h *= 0.998;
+    h -= depth * divergence * u_dt * 0.01; // reduced coupling coefficient
+    h *= 0.95; // strong damping to prevent blowup
+    h = clamp(h, -10.0, 10.0);
 
     // SST evolution with diurnal cycle
     // Solar heating during day, radiative cooling at night
@@ -329,14 +330,14 @@ uniform sampler2D u_ocean_surface; // ocean surface (for SST -> evaporation)
 uniform float u_dt;
 uniform int u_tick;
 
-const float PRESSURE_SPEED = 50.0;
-const float FRICTION = 0.008;
+const float PRESSURE_SPEED = 0.5;   // reduced from 50 — CFL requires PRESSURE_SPEED * dt / dx < 1
+const float FRICTION = 0.05;        // stronger friction for stability
 const float CORIOLIS = 0.00005;
 const float EVAP_RATE = 0.00002;
 const float PRECIP_THRESHOLD = 0.7;
 const float PI = 3.14159265;
 
-const vec2 TRADE_WIND = vec2(-5.0, 1.0); // stronger trade wind
+const vec2 TRADE_WIND = vec2(-5.0, 1.0);
 
 // Diurnal cycle
 float solarFactor(int tick) {
@@ -391,11 +392,12 @@ void main() {
     float dpdy = (pU - pD) / (2.0 * dx);
 
     // Wind forcing: pressure gradient + Coriolis + trade wind relaxation
-    float du = (-dpdx * PRESSURE_SPEED + CORIOLIS * windV - FRICTION * (windU - TRADE_WIND.x)) * u_dt;
-    float dv = (-dpdy * PRESSURE_SPEED - CORIOLIS * windU - FRICTION * (windV - TRADE_WIND.y)) * u_dt;
-
-    windU += du;
-    windV += dv;
+    // Use implicit friction for stability: u_new = (u_old + forcing*dt) / (1 + friction*dt)
+    float forcingU = -dpdx * PRESSURE_SPEED + CORIOLIS * windV;
+    float forcingV = -dpdy * PRESSURE_SPEED - CORIOLIS * windU;
+    float frictionDamp = 1.0 / (1.0 + FRICTION * u_dt);
+    windU = (windU + forcingU * u_dt + FRICTION * TRADE_WIND.x * u_dt) * frictionDamp;
+    windV = (windV + forcingV * u_dt + FRICTION * TRADE_WIND.y * u_dt) * frictionDamp;
 
     // Orographic forcing
     if (elev > 0.0) {
@@ -427,15 +429,19 @@ void main() {
 
     humidity = clamp(humidity, 0.0, 1.0);
 
-    // Pressure: thermal + dynamic
+    // Pressure: relax toward thermal equilibrium (no explicit wave equation — too unstable)
+    // Thermal pressure drives the dynamics; divergence provides small correction
     float uL = texture(u_atmo_prev, uv - vec2(texel.x, 0)).r;
     float uR = texture(u_atmo_prev, uv + vec2(texel.x, 0)).r;
     float vD = texture(u_atmo_prev, uv - vec2(0, texel.y)).g;
     float vU = texture(u_atmo_prev, uv + vec2(0, texel.y)).g;
     float divergence = ((uR - uL) + (vU - vD)) / (2.0 * dx);
-    pressure -= PRESSURE_SPEED * divergence * u_dt;
-    // Relax toward thermal equilibrium pressure
-    pressure = mix(pressure, thermalPressure, 0.01 * u_dt);
+    // Gently adjust pressure from divergence (small coefficient for stability)
+    pressure -= 0.01 * divergence * u_dt;
+    // Strong relaxation toward thermal equilibrium
+    pressure = mix(pressure, thermalPressure, 0.1);
+    // Clamp for safety
+    pressure = clamp(pressure, 990.0, 1030.0);
 
     // === BOUNDARY FORCING: Sustained trade wind at edges ===
     float edgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));

@@ -498,6 +498,17 @@ void IslandSimulator::dispatchCompute(int w, int h) {
     compositeDisplay(w, h);
 }
 
+// ── Public tick for testing ───────────────────────────────────
+
+void IslandSimulator::advanceTick() {
+    for (auto& layer : m_layers) {
+        if (layer.active && (m_tick % layer.tick_interval == 0)) {
+            dispatchLayer(layer);
+        }
+    }
+    m_tick++;
+}
+
 // ── Interaction ───────────────────────────────────────────────
 
 void IslandSimulator::onScroll(double, double yoff, bool ctrl, bool shift, bool alt) {
