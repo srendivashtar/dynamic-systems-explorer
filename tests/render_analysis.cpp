@@ -49,8 +49,12 @@ int main() {
     log("Advanced to tick " + std::to_string(sim.currentTick()) +
         " (hour of day: " + std::to_string((sim.currentTick() * 60 % 86400) / 3600) + ")");
 
-    // Render the composite
-    sim.dispatchCompute(W, H);
+    // Finish preseed and render composite
+    // dispatchCompute may still be in preseed mode — keep calling until display tex exists
+    for (int attempt = 0; attempt < 100; attempt++) {
+        sim.dispatchCompute(W, H);
+        if (sim.getTexture() != 0) break;
+    }
 
     // Read back display texture
     GLuint tex = sim.getTexture();

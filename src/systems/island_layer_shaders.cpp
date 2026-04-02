@@ -1986,7 +1986,7 @@ void main() {
 
                 // ── Multi-scale canopy texture ──
                 // Large-scale patches (forest/clearing boundary)
-                float patch = licHash(uv * 15.0 + 1.1) * 0.3;
+                float patchNoise = licHash(uv * 15.0 + 1.1) * 0.3;
                 // Medium-scale tree clusters
                 float cluster = licHash(uv * 50.0) * 0.4;
                 // Individual tree crowns
@@ -1995,7 +1995,7 @@ void main() {
                 float leaf = licHash(uv * 400.0) * 0.2;
 
                 // Combine: darker in gaps, lighter on crown tops
-                float canopyTexture = patch + cluster * 0.5 + crown * 0.3 + leaf;
+                float canopyTexture = patchNoise + cluster * 0.5 + crown * 0.3 + leaf;
                 canopyTexture = clamp(canopyTexture * 0.8, 0.0, 1.0);
 
                 // Mix base and highlight based on texture
