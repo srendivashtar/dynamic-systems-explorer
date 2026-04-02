@@ -211,8 +211,12 @@ void IslandSimulator::compileLayer(LayerId id) {
     std::string body;
     switch (id) {
         case LayerId::OceanSurface: body = buildOceanSurfaceShaderBody(); break;
+        case LayerId::OceanMid:    body = buildOceanMidShaderBody(); break;
+        case LayerId::OceanDeep:   body = buildOceanDeepShaderBody(); break;
         case LayerId::AtmoSurface:  body = buildAtmoSurfaceShaderBody(); break;
-        default: return; // Not implemented yet (Phase 2+)
+        case LayerId::AtmoMid:     body = buildAtmoMidShaderBody(); break;
+        case LayerId::AtmoUpper:   body = buildAtmoUpperShaderBody(); break;
+        default: return; // Not implemented yet (Phase 3+)
     }
 
     std::string src = buildIslandShaderPreamble(m_gridRes) + body;
@@ -277,6 +281,43 @@ void IslandSimulator::dispatchLayer(SimulationLayer& layer) {
         glActiveTexture(GL_TEXTURE0 + texUnit);
         glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::OceanSurface].readTex());
         glUniform1i(glGetUniformLocation(layer.program, "u_ocean_surface"), texUnit++);
+    } else if (layer.id == LayerId::OceanMid) {
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, layer.readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_ocean_mid_prev"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::OceanSurface].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_ocean_surface"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::OceanDeep].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_ocean_deep"), texUnit++);
+    } else if (layer.id == LayerId::OceanDeep) {
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, layer.readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_ocean_deep_prev"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::OceanMid].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_ocean_mid"), texUnit++);
+    } else if (layer.id == LayerId::AtmoMid) {
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, layer.readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_atmo_mid_prev"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::AtmoSurface].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_atmo_surface"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::AtmoUpper].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_atmo_upper"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::OceanSurface].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_ocean_surface"), texUnit++);
+    } else if (layer.id == LayerId::AtmoUpper) {
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, layer.readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_atmo_upper_prev"), texUnit++);
+        glActiveTexture(GL_TEXTURE0 + texUnit);
+        glBindTexture(GL_TEXTURE_2D, m_layers[(int)LayerId::AtmoMid].readTex());
+        glUniform1i(glGetUniformLocation(layer.program, "u_atmo_mid"), texUnit++);
     }
 
     glUniform1f(glGetUniformLocation(layer.program, "u_dt"), m_physDt);
@@ -352,7 +393,11 @@ void IslandSimulator::dispatchCompute(int w, int h) {
         allocateTextures();
         compileTerrain();
         compileLayer(LayerId::OceanSurface);
+        compileLayer(LayerId::OceanMid);
+        compileLayer(LayerId::OceanDeep);
         compileLayer(LayerId::AtmoSurface);
+        compileLayer(LayerId::AtmoMid);
+        compileLayer(LayerId::AtmoUpper);
         compileComposite();
     }
 

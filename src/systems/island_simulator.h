@@ -154,3 +154,7 @@ std::string buildTerrainShaderBody();
 std::string buildOceanSurfaceShaderBody();
 std::string buildAtmoSurfaceShaderBody();
 std::string buildCompositeShaderBody();
+std::string buildOceanMidShaderBody();
+std::string buildOceanDeepShaderBody();
+std::string buildAtmoMidShaderBody();
+std::string buildAtmoUpperShaderBody();
