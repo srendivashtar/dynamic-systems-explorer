@@ -418,7 +418,8 @@ void main() {
 // ── Composite visualization shader ────────────────────────────
 
 std::string buildMedCompositeShaderBody() {
-    return R"(
+    std::ostringstream s;
+    s << R"(
 uniform sampler2D u_weather;
 uniform sampler2D u_agriculture;
 uniform sampler2D u_land_use;
@@ -481,11 +482,9 @@ vec3 settlementColor(float sType) {
 // ── Helper: distinct territory color from lord index ─────────
 vec3 territoryColor(int lordIdx) {
     if (lordIdx < 0) return vec3(0.3, 0.3, 0.3); // free/unattached: grey
-    // Generate distinct colors using golden ratio hue spacing
     float hue = fract(float(lordIdx) * 0.618033988749895);
     float sat = 0.5 + 0.3 * fract(float(lordIdx) * 0.377);
     float val = 0.6 + 0.2 * fract(float(lordIdx) * 0.721);
-    // HSV to RGB
     float h = hue * 6.0;
     float c = val * sat;
     float x = c * (1.0 - abs(mod(h, 2.0) - 1.0));
@@ -506,6 +505,33 @@ vec3 territoryColor(int lordIdx) {
 float medTerrainHeight(vec2 tuv) {
     vec4 tv = texture(u_terrain, clamp(tuv, vec2(0.001), vec2(0.999)));
     return tv.r * 0.0003;
+}
+
+// ── Muted terrain base for overlay modes ────────────────────
+vec3 mutedTerrainBase(float elev, float frst, float snw, vec2 uv) {
+    vec3 lowC  = vec3(0.25, 0.28, 0.20);
+    vec3 highC = vec3(0.30, 0.28, 0.22);
+    vec3 pkC   = vec3(0.35, 0.33, 0.30);
+    float b1 = smoothstep(0.0, 300.0, elev);
+    float b2 = smoothstep(300.0, 700.0, elev);
+    vec3 c = mix(lowC, highC, b1);
+    c = mix(c, pkC, b2);
+    c = mix(c, vec3(0.18, 0.22, 0.14), frst * 0.3);
+    c = mix(c, vec3(0.50, 0.50, 0.52), snw * 0.4);
+    // subtle noise grain
+    c += (medHash(uv * 500.0) - 0.5) * 0.03;
+    return c;
+}
+
+// ── Season helper: returns 0=winter,1=spring,2=summer,3=autumn blend weights ──
+vec4 seasonWeights(int dayOfYear) {
+    float d = float(dayOfYear);
+    float wt_spring = smoothstep(40.0, 80.0, d) - smoothstep(150.0, 170.0, d);
+    float wt_summer = smoothstep(140.0, 170.0, d) - smoothstep(250.0, 270.0, d);
+    float wt_autumn = smoothstep(240.0, 270.0, d) - smoothstep(320.0, 340.0, d);
+    float wt_winter = 1.0 - max(wt_spring, max(wt_summer, wt_autumn));
+    return vec4(max(wt_spring, 0.0), max(wt_summer, 0.0),
+                max(wt_autumn, 0.0), max(wt_winter, 0.0));
 }
 
 )" R"(
@@ -662,7 +688,9 @@ void main() {
 
 )" R"(
 
-    // ── 2D VIEWS ────────────────────────────────────────────
+    // ══════════════════════════════════════════════════════════
+    // ── 2D VIEWS ─────────────────────────────────────────────
+    // ══════════════════════════════════════════════════════════
     vec2 uv = (vec2(px) + 0.5) / float(u_grid_res);
 
     vec4 terrain = texture(u_terrain, uv);
@@ -677,154 +705,494 @@ void main() {
     float temp      = weather.r;
     float rain      = weather.g;
     float snow      = weather.b;
+    float wind      = weather.a;
+
+    float eps = 1.0 / float(u_grid_res);
+    vec4 sw = seasonWeights(u_day_of_year);
+    float landUseType = land.r;
 
     vec3 color = vec3(0.0);
 
-    // ── MODE 0: TERRAIN ──────────────────────────────────────
+)" R"(
+
+    // ══════════════════════════════════════════════════════════
+    // ── MODE 0: RICH TERRAIN MAP ─────────────────────────────
+    // ══════════════════════════════════════════════════════════
     if (u_display_mode == 0) {
-        // Ocean
         if (elevation < 1.0) {
-            color = vec3(0.15, 0.25, 0.5);
+            // ── OCEAN with wave texture ──────────────────────
+            // Depth gradient: darker in center, lighter near coast
+            // Check distance to nearest land by sampling neighbors
+            float landProx = 0.0;
+            for (int dy = -3; dy <= 3; dy++) {
+                for (int dx = -3; dx <= 3; dx++) {
+                    vec2 smp = uv + vec2(float(dx), float(dy)) * eps * 2.0;
+                    float se = texture(u_terrain, smp).r;
+                    if (se >= 1.0) {
+                        float dd = length(vec2(float(dx), float(dy)));
+                        landProx = max(landProx, 1.0 - dd / 5.0);
+                    }
+                }
+            }
+            landProx = clamp(landProx, 0.0, 1.0);
+
+            // Deep ocean base
+            vec3 deepOcean = vec3(0.06, 0.12, 0.28);
+            vec3 shallowOcean = vec3(0.12, 0.28, 0.48);
+            vec3 coastWater = vec3(0.20, 0.40, 0.55);
+            color = mix(deepOcean, shallowOcean, landProx * 0.6);
+            color = mix(color, coastWater, landProx * landProx);
+
+            // Subtle wave texture (animated)
+            float wave1 = medNoise(uv * 80.0 + vec2(float(u_tick) * 0.02, 0.0));
+            float wave2 = medNoise(uv * 120.0 + vec2(0.0, float(u_tick) * 0.015));
+            float waves = wave1 * 0.5 + wave2 * 0.5;
+            color += vec3(0.03, 0.06, 0.10) * (waves - 0.5) * 2.0;
+
+            // Whitecap foam near coast
+            float foam = medNoise(uv * 200.0 + float(u_tick) * 0.05);
+            foam = smoothstep(0.6, 0.9, foam) * landProx * 0.4;
+            color = mix(color, vec3(0.7, 0.75, 0.8), foam);
+
+)" R"(
+
         } else {
-            // Green lowlands to brown highlands
-            vec3 lowland  = vec3(0.3, 0.55, 0.2);
-            vec3 highland = vec3(0.55, 0.4, 0.25);
-            vec3 peak     = vec3(0.6, 0.6, 0.55);
-            float t1 = smoothstep(0.0, 300.0, elevation);
-            float t2 = smoothstep(300.0, 700.0, elevation);
-            color = mix(lowland, highland, t1);
-            color = mix(color, peak, t2);
+            // ── LAND ─────────────────────────────────────────
 
-            // Forest overlay
-            color = mix(color, vec3(0.15, 0.35, 0.1), forest * 0.6);
+            // ── Beach: thin sand strip at coastline (elev 1-10) ──
+            float beachMask = smoothstep(1.0, 3.0, elevation) * (1.0 - smoothstep(8.0, 14.0, elevation));
+            vec3 sandColor = vec3(0.82, 0.76, 0.55) + (medHash(uv * 300.0) - 0.5) * 0.06;
 
-            // River highlight (low elevation in a channel = darker blue-green)
-            // Detect rivers by checking if elevation is locally low
-            float elevN = texture(u_terrain, uv + vec2(0.0, -1.0 / float(u_grid_res))).r;
-            float elevS = texture(u_terrain, uv + vec2(0.0,  1.0 / float(u_grid_res))).r;
-            float elevE = texture(u_terrain, uv + vec2( 1.0 / float(u_grid_res), 0.0)).r;
-            float elevW = texture(u_terrain, uv + vec2(-1.0 / float(u_grid_res), 0.0)).r;
-            float avgNeighbor = (elevN + elevS + elevE + elevW) * 0.25;
-            float riverIndicator = smoothstep(0.0, 15.0, avgNeighbor - elevation);
-            color = mix(color, vec3(0.2, 0.4, 0.7), riverIndicator * 0.8);
+            // ── Base elevation coloring ──────────────────────
+            vec3 lowlandBase = vec3(0.35, 0.55, 0.22);
+            vec3 highlandBase = vec3(0.50, 0.38, 0.25);
+            vec3 peakBase = vec3(0.55, 0.55, 0.50);
+            float b1 = smoothstep(30.0, 300.0, elevation);
+            float b2 = smoothstep(300.0, 650.0, elevation);
+            vec3 elevColor = mix(lowlandBase, highlandBase, b1);
+            elevColor = mix(elevColor, peakBase, b2);
 
-            // Snow overlay
-            color = mix(color, vec3(0.95, 0.95, 1.0), snow * 0.9);
+            // Multi-scale noise for natural variation
+            float terrNoise = medFbm(uv * 25.0, 4) * 0.12 - 0.06;
+            elevColor += terrNoise;
+
+            // ── Highland: rock texture + heather purple tint ─
+            float highlandMask = smoothstep(250.0, 400.0, elevation);
+            vec3 rockTex = vec3(0.42, 0.38, 0.32) + medFbm(uv * 60.0, 4) * 0.15;
+            vec3 heather = vec3(0.45, 0.28, 0.42);
+            float heatherNoise = medNoise(uv * 40.0 + 3.7);
+            rockTex = mix(rockTex, heather, heatherNoise * 0.3);
+            elevColor = mix(elevColor, rockTex, highlandMask);
+
+            // ── Peaks: grey rock + snow above 500m ───────────
+            float peakMask = smoothstep(500.0, 650.0, elevation);
+            vec3 greyRock = vec3(0.50, 0.48, 0.45) + medFbm(uv * 80.0, 3) * 0.1;
+            vec3 peakSnow = vec3(0.92, 0.93, 0.96);
+            float snowLine = smoothstep(500.0, 600.0, elevation);
+            greyRock = mix(greyRock, peakSnow, snowLine * 0.7);
+            elevColor = mix(elevColor, greyRock, peakMask);
+
+)" R"(
+
+            // ── Determine land-use-specific coloring ─────────
+            vec3 landColor = elevColor;
+            bool isField = (landUseType > 0.15 && landUseType < 0.25);
+            bool isPasture = (landUseType > 0.35 && landUseType < 0.45);
+            bool isForestLU = (landUseType > 0.55 && landUseType < 0.65);
+
+            if (isField && elevation < 250.0) {
+                // ── Lowland fields: strip farming with seasonal color ──
+                // Sinusoidal strip pattern (ridge-and-furrow)
+                float stripAngle = medHash(floor(uv * 20.0)) * 0.5;
+                float stripPattern = sin((uv.x * cos(stripAngle) + uv.y * sin(stripAngle)) * 350.0);
+                stripPattern = stripPattern * 0.5 + 0.5;
+                float furrow = smoothstep(0.3, 0.5, stripPattern);
+
+                // Seasonal colors
+                // Spring: bright green
+                vec3 springField = mix(vec3(0.28, 0.52, 0.18), vec3(0.38, 0.62, 0.22), furrow);
+                // Summer: golden wheat + some green barley
+                vec3 summerWheat = mix(vec3(0.78, 0.68, 0.28), vec3(0.85, 0.75, 0.32), furrow);
+                vec3 summerBarley = mix(vec3(0.40, 0.55, 0.25), vec3(0.50, 0.62, 0.30), furrow);
+                float barleyMix = step(0.65, medHash(floor(uv * 15.0)));
+                vec3 summerField = mix(summerWheat, summerBarley, barleyMix);
+                // Autumn: brown ploughed + some golden harvest
+                vec3 autumnPlough = mix(vec3(0.38, 0.28, 0.15), vec3(0.45, 0.32, 0.18), furrow);
+                vec3 autumnHarv = mix(vec3(0.72, 0.60, 0.25), vec3(0.65, 0.55, 0.22), furrow);
+                float harvMix = step(0.7, medHash(floor(uv * 12.0) + 5.0));
+                vec3 autumnField = mix(autumnPlough, autumnHarv, harvMix);
+                // Winter: snow/frost or brown mud
+                vec3 winterMud = mix(vec3(0.30, 0.25, 0.18), vec3(0.35, 0.28, 0.20), furrow);
+                vec3 winterSnow = mix(vec3(0.80, 0.82, 0.85), vec3(0.85, 0.87, 0.90), furrow);
+                vec3 winterField = mix(winterMud, winterSnow, snow * 0.8);
+
+                landColor = springField * sw.x + summerField * sw.y
+                          + autumnField * sw.z + winterField * sw.w;
+
+                // Add fine soil texture
+                landColor += (medHash(uv * 500.0) - 0.5) * 0.04;
+
+)" R"(
+
+            } else if (isPasture && elevation < 300.0) {
+                // ── Pasture: soft green with sheep-dot texture ──
+                vec3 pastureGreen = vec3(0.32, 0.52, 0.22) + medFbm(uv * 30.0, 3) * 0.08;
+                // Seasonal tint
+                pastureGreen = mix(pastureGreen, vec3(0.45, 0.55, 0.30), sw.y * 0.3); // summer brighter
+                pastureGreen = mix(pastureGreen, vec3(0.35, 0.40, 0.22), sw.z * 0.3); // autumn duller
+                pastureGreen = mix(pastureGreen, vec3(0.40, 0.42, 0.35), sw.w * snow * 0.5); // winter
+
+                // Sheep dots: tiny white noise spots
+                float sheepNoise = medHash(floor(uv * 400.0));
+                float sheepSpot = step(0.985, sheepNoise);
+                pastureGreen = mix(pastureGreen, vec3(0.88, 0.86, 0.82), sheepSpot * 0.7);
+
+                landColor = pastureGreen;
+
+            } else if ((isForestLU || forest > 0.4) && elevation < 500.0) {
+                // ── Forest: dark green with tree-crown noise ────
+                vec3 forestDark = vec3(0.08, 0.22, 0.06);
+                vec3 forestMid = vec3(0.12, 0.30, 0.08);
+                vec3 forestLight = vec3(0.22, 0.40, 0.15);
+
+                // Tree crown texture using multi-scale noise
+                float crownNoise = medFbm(uv * 60.0, 4);
+                float crownDetail = medNoise(uv * 150.0);
+                vec3 forestCol = mix(forestDark, forestMid, crownNoise);
+                forestCol = mix(forestCol, forestLight, crownDetail * 0.3);
+
+                // Lighter at forest edges (lower forest density)
+                float edgeFade = smoothstep(0.3, 0.7, forest);
+                forestCol = mix(elevColor, forestCol, edgeFade * 0.85);
+
+                // Seasonal variation
+                forestCol = mix(forestCol, forestCol * vec3(1.1, 1.15, 0.9), sw.x * 0.3);
+                forestCol = mix(forestCol, forestCol * vec3(0.9, 0.85, 0.6), sw.z * 0.4);
+                forestCol = mix(forestCol, vec3(0.35, 0.35, 0.30), sw.w * snow * 0.6);
+
+                landColor = forestCol;
+            }
+
+)" R"(
+
+            // Apply beach
+            landColor = mix(landColor, sandColor, beachMask * 0.85);
+
+            // ── Rivers: blue with slight glow ────────────────
+            float elevN = texture(u_terrain, uv + vec2(0.0, -eps)).r;
+            float elevS = texture(u_terrain, uv + vec2(0.0,  eps)).r;
+            float elevE = texture(u_terrain, uv + vec2( eps, 0.0)).r;
+            float elevW = texture(u_terrain, uv + vec2(-eps, 0.0)).r;
+            float avgNb = (elevN + elevS + elevE + elevW) * 0.25;
+            float riverInd = smoothstep(0.0, 12.0, avgNb - elevation);
+
+            // Check wider neighborhood for river convergence (wider rivers)
+            float elevN2 = texture(u_terrain, uv + vec2(0.0, -eps * 3.0)).r;
+            float elevS2 = texture(u_terrain, uv + vec2(0.0,  eps * 3.0)).r;
+            float elevE2 = texture(u_terrain, uv + vec2( eps * 3.0, 0.0)).r;
+            float elevW2 = texture(u_terrain, uv + vec2(-eps * 3.0, 0.0)).r;
+            float avgNb2 = (elevN2 + elevS2 + elevE2 + elevW2) * 0.25;
+            float riverWide = smoothstep(0.0, 20.0, avgNb2 - elevation);
+            float riverTotal = max(riverInd, riverWide * 0.6);
+
+            // River color with glow
+            vec3 riverColor = vec3(0.15, 0.35, 0.65);
+            vec3 riverGlow = vec3(0.25, 0.45, 0.75);
+            float riverGlowMask = smoothstep(0.1, 0.5, riverTotal);
+            landColor = mix(landColor, riverGlow, riverGlowMask * 0.2); // outer glow
+            landColor = mix(landColor, riverColor, riverTotal * 0.85);  // river core
+
+            // ── Snow overlay ─────────────────────────────────
+            landColor = mix(landColor, vec3(0.93, 0.94, 0.97), snow * 0.85);
+
+            // ── Subtle hillshade ─────────────────────────────
+            float shadeDx = elevE - elevW;
+            float shadeDy = elevS - elevN;
+            vec3 norm2d = normalize(vec3(-shadeDx, 2.0 * eps * 200.0, -shadeDy));
+            vec3 sunDir = normalize(vec3(0.5, 0.8, 0.3));
+            float shade = max(dot(norm2d, sunDir), 0.0);
+            landColor *= (0.55 + 0.45 * shade);
+
+            color = landColor;
         }
     }
 
 )" R"(
 
-    // ── MODE 1: FOOD ─────────────────────────────────────────
+    // ══════════════════════════════════════════════════════════
+    // ── MODE 1: FOOD PRODUCTION (enhanced) ───────────────────
+    // ══════════════════════════════════════════════════════════
     if (u_display_mode == 1) {
         if (elevation < 1.0) {
-            color = vec3(0.1, 0.15, 0.3);
+            color = vec3(0.06, 0.10, 0.22);
         } else {
+            // Muted terrain underneath
+            color = mutedTerrainBase(elevation, forest, snow, uv);
+
             float yield_ = agri.b;
             float growth = agri.g;
-            bool isField = (land.r > 0.15 && land.r < 0.25);
+            bool isField = (landUseType > 0.15 && landUseType < 0.25);
+
             if (isField) {
-                // Green = good yield/growth, Red = deficit
-                float surplus = yield_ * growth; // simple proxy
-                color = mix(vec3(0.7, 0.2, 0.1), vec3(0.2, 0.7, 0.1), surplus);
-            } else {
-                // Non-field land: muted terrain
-                color = vec3(0.3, 0.3, 0.25);
+                // Surplus/deficit indicator
+                float surplus = yield_ * growth;
+                float deficit = 1.0 - surplus;
+
+                // Green glow for surplus, red for deficit
+                vec3 surplusColor = vec3(0.15, 0.65, 0.10);
+                vec3 deficitColor = vec3(0.70, 0.12, 0.08);
+                vec3 fieldColor = mix(deficitColor, surplusColor, surplus);
+
+                // Strip pattern for field visibility
+                float strip = sin(uv.x * 250.0 + uv.y * 50.0) * 0.5 + 0.5;
+                fieldColor *= (0.85 + 0.15 * strip);
+
+                color = mix(color, fieldColor, 0.75);
+
+                // Golden sparkles near high-yield areas
+                if (surplus > 0.6) {
+                    float sparkle = medHash(floor(uv * 600.0) + float(u_tick) * 0.3);
+                    float sparkMask = step(0.92, sparkle);
+                    color = mix(color, vec3(1.0, 0.90, 0.35), sparkMask * 0.8 * surplus);
+                }
+
+                // Famine: dark red pulsing
+                if (surplus < 0.15) {
+                    float pulse = 0.5 + 0.5 * sin(float(u_tick) * 0.15);
+                    color = mix(color, vec3(0.45, 0.02, 0.02), pulse * 0.6 * deficit);
+                }
             }
         }
-    }
-
-    // ── MODE 2: LAND USE ─────────────────────────────────────
-    if (u_display_mode == 2) {
-        if (elevation < 1.0) {
-            color = vec3(0.1, 0.15, 0.3);
-        } else {
-            float use = land.r;
-            // 0=wilderness, 0.2=field, 0.4=pasture, 0.6=managed forest, 0.8=town, 1.0=road
-            if (use < 0.1) {
-                color = vec3(0.2, 0.25, 0.15);       // wilderness: dark green-brown
-            } else if (use < 0.3) {
-                color = vec3(0.85, 0.75, 0.3);       // field: gold
-            } else if (use < 0.5) {
-                color = vec3(0.35, 0.6, 0.25);       // pasture: green
-            } else if (use < 0.7) {
-                color = vec3(0.1, 0.25, 0.08);       // managed forest: dark green
-            } else if (use < 0.9) {
-                color = vec3(0.5, 0.35, 0.2);        // town: brown
-            } else {
-                color = vec3(0.45, 0.42, 0.38);      // road: grey-brown
-            }
-        }
-    }
-
-    // ── MODE 3: POPULATION ───────────────────────────────────
-    if (u_display_mode == 3) {
-        // Background: muted terrain
-        if (elevation < 1.0) {
-            color = vec3(0.1, 0.15, 0.3);
-        } else {
-            color = vec3(0.25, 0.25, 0.22);
-        }
-        // Settlement dots are drawn below (sized by population)
     }
 
 )" R"(
 
-    // ── MODE 4: WEATHER (temperature colormap) ───────────────
-    if (u_display_mode == 4) {
+    // ══════════════════════════════════════════════════════════
+    // ── MODE 2: LAND USE (textured) ──────────────────────────
+    // ══════════════════════════════════════════════════════════
+    if (u_display_mode == 2) {
         if (elevation < 1.0) {
-            color = vec3(0.1, 0.15, 0.3);
+            color = vec3(0.06, 0.10, 0.22);
         } else {
-            // Map temperature to color: cold blue -> mild green -> hot red
-            // Range roughly -10C to 25C
-            float tNorm = clamp((temp + 10.0) / 35.0, 0.0, 1.0);
-            // Use colormap sampler if available
-            color = texture(u_colormap, tNorm).rgb;
-            // Fallback manual colormap in case colormap is white/missing
-            vec3 cold   = vec3(0.2, 0.3, 0.8);
-            vec3 cool   = vec3(0.3, 0.6, 0.7);
-            vec3 mild   = vec3(0.4, 0.7, 0.3);
-            vec3 warm   = vec3(0.8, 0.7, 0.2);
-            vec3 hot    = vec3(0.9, 0.3, 0.1);
-            // Blend based on tNorm
-            if (tNorm < 0.25) {
-                color = mix(cold, cool, tNorm / 0.25);
-            } else if (tNorm < 0.5) {
-                color = mix(cool, mild, (tNorm - 0.25) / 0.25);
-            } else if (tNorm < 0.75) {
-                color = mix(mild, warm, (tNorm - 0.5) / 0.25);
+            float use = landUseType;
+            float tex1 = medFbm(uv * 40.0, 3);
+            float tex2 = medNoise(uv * 100.0);
+
+            if (use < 0.1) {
+                // Wilderness: dark green-brown with organic noise
+                vec3 wildBase = vec3(0.18, 0.22, 0.12);
+                wildBase += (tex1 - 0.5) * 0.08;
+                color = wildBase;
+            } else if (use < 0.3) {
+                // Field: gold with visible strip pattern
+                float strip = sin(uv.x * 300.0 + uv.y * 80.0) * 0.5 + 0.5;
+                vec3 fieldBase = vec3(0.78, 0.68, 0.25);
+                vec3 furrowC = vec3(0.55, 0.45, 0.18);
+                color = mix(furrowC, fieldBase, strip);
+                color += (tex2 - 0.5) * 0.06;
+            } else if (use < 0.5) {
+                // Pasture: green with gentle variation
+                vec3 pastBase = vec3(0.30, 0.55, 0.20);
+                pastBase += (tex1 - 0.5) * 0.10;
+                // Sheep dots
+                float sheep = step(0.988, medHash(floor(uv * 350.0)));
+                color = mix(pastBase, vec3(0.85, 0.83, 0.78), sheep * 0.6);
+            } else if (use < 0.7) {
+                // Managed forest: dark green with tree crown texture
+                float crown = medFbm(uv * 55.0, 4);
+                vec3 fBase = vec3(0.08, 0.20, 0.06);
+                vec3 fLight = vec3(0.15, 0.32, 0.10);
+                color = mix(fBase, fLight, crown);
+                color += tex2 * 0.04;
+            } else if (use < 0.9) {
+                // Town: brown with structure noise
+                vec3 townBase = vec3(0.48, 0.34, 0.20);
+                float struct_ = medNoise(uv * 200.0);
+                color = townBase + (struct_ - 0.5) * 0.10;
             } else {
-                color = mix(warm, hot, (tNorm - 0.75) / 0.25);
+                // Road: grey-brown
+                vec3 roadBase = vec3(0.42, 0.38, 0.32);
+                roadBase += (tex2 - 0.5) * 0.05;
+                color = roadBase;
             }
-            // Snow overlay
-            color = mix(color, vec3(0.95, 0.95, 1.0), snow * 0.7);
         }
     }
 
-    // ── MODE 5: TRADE FLOW ─────────────────────────────────────
-    if (u_display_mode == 5) {
-        // Dark background with terrain outline
+)" R"(
+
+    // ══════════════════════════════════════════════════════════
+    // ── MODE 3: POPULATION (enhanced) ────────────────────────
+    // ══════════════════════════════════════════════════════════
+    if (u_display_mode == 3) {
         if (elevation < 1.0) {
-            color = vec3(0.05, 0.08, 0.15);
+            color = vec3(0.06, 0.10, 0.22);
         } else {
-            color = vec3(0.12, 0.12, 0.10);
+            // Muted terrain base
+            color = mutedTerrainBase(elevation, forest, snow, uv);
         }
 
-        // Draw animated trade arrows along trade flow segments
+        // Warm glowing circles + smoke from settlements
+        for (int si = 0; si < u_settlement_count; si++) {
+            vec2 sp = u_settlement_pos[si].xy;
+            float sPop = u_settlement_pos[si].w;
+            float d = length(uv - sp);
+
+            // Glow radius proportional to population
+            float glowRad = 0.01 + 0.02 * clamp(sPop / 500.0, 0.0, 3.0);
+            float glow = smoothstep(glowRad, glowRad * 0.1, d);
+
+            // Warm glow color
+            vec3 warmGlow = vec3(0.85, 0.55, 0.15);
+            color = mix(color, warmGlow, glow * 0.35);
+
+            // Smoke wisps: animated noise rising from settlement
+            vec2 smokeUV = uv - sp;
+            // Smoke rises upward (negative y in UV space = up on screen)
+            smokeUV.y += float(u_tick) * 0.0008;
+            float smokeNoise = medNoise(smokeUV * 300.0 + float(u_tick) * 0.02);
+            float smokeMask = smoothstep(glowRad * 0.5, 0.0, d);
+            // Only above the settlement (negative y direction)
+            float aboveMask = smoothstep(0.0, -glowRad * 2.0, uv.y - sp.y);
+            float smoke = smokeNoise * smokeMask * aboveMask * 0.3;
+            color = mix(color, vec3(0.55, 0.52, 0.50), smoke);
+        }
+    }
+
+)" R"(
+
+    // ══════════════════════════════════════════════════════════
+    // ── MODE 4: WEATHER (enhanced with wind + rain) ──────────
+    // ══════════════════════════════════════════════════════════
+    if (u_display_mode == 4) {
+        if (elevation < 1.0) {
+            color = vec3(0.06, 0.10, 0.22);
+        } else {
+            // Smooth temperature gradient
+            float tNorm = clamp((temp + 10.0) / 35.0, 0.0, 1.0);
+            vec3 cold   = vec3(0.15, 0.22, 0.72);
+            vec3 cool   = vec3(0.22, 0.52, 0.62);
+            vec3 mild   = vec3(0.32, 0.62, 0.28);
+            vec3 warm   = vec3(0.72, 0.62, 0.18);
+            vec3 hot    = vec3(0.85, 0.25, 0.08);
+            // Smooth 5-point gradient
+            float s1 = smoothstep(0.0, 0.25, tNorm);
+            float s2 = smoothstep(0.25, 0.50, tNorm);
+            float s3 = smoothstep(0.50, 0.75, tNorm);
+            float s4 = smoothstep(0.75, 1.00, tNorm);
+            color = mix(cold, cool, s1);
+            color = mix(color, mild, s2);
+            color = mix(color, warm, s3);
+            color = mix(color, hot, s4);
+
+            // Subtle terrain shadow underneath
+            float terrShadow = 0.85 + 0.15 * smoothstep(0.0, 400.0, elevation);
+            color *= terrShadow;
+
+            // ── Rain streaks in rainy areas ──────────────────
+            if (rain > 1.5) {
+                float rainIntensity = smoothstep(1.5, 4.0, rain);
+                // Animated diagonal rain streaks
+                float rainStreak = medNoise(vec2(uv.x * 200.0 + float(u_tick) * 0.8,
+                                                  uv.y * 400.0 + float(u_tick) * 2.5));
+                rainStreak = smoothstep(0.55, 0.75, rainStreak);
+                vec3 rainColor = vec3(0.35, 0.45, 0.70);
+                color = mix(color, rainColor, rainStreak * rainIntensity * 0.4);
+            }
+
+            // ── Snow accumulation overlay ────────────────────
+            color = mix(color, vec3(0.92, 0.93, 0.97), snow * 0.75);
+
+)" R"(
+
+            // ── Wind direction arrows (grid every ~32 pixels) ──
+            float gridSpacing = 32.0 / float(u_grid_res);
+            vec2 gridCell = floor(uv / gridSpacing + 0.5) * gridSpacing;
+            vec2 cellOffset = uv - gridCell;
+
+            // Only draw if within arrow region
+            float arrowSize = gridSpacing * 0.35;
+            if (abs(cellOffset.x) < arrowSize && abs(cellOffset.y) < arrowSize) {
+                // Sample wind at grid center
+                vec4 gridWeather = texture(u_weather, gridCell);
+                float gWind = gridWeather.a;
+                float gTemp = gridWeather.r;
+
+                // Prevailing westerly with noise deviation
+                float windAngle = 3.14159 * 0.0;  // base: eastward
+                float windDev = (medNoise(gridCell * 15.0 + float(u_tick) * 0.005) - 0.5) * 1.5;
+                windAngle += windDev;
+
+                // Arrow as rotated coordinate check
+                float ca = cos(windAngle);
+                float sa = sin(windAngle);
+                vec2 rotOff = vec2(cellOffset.x * ca + cellOffset.y * sa,
+                                  -cellOffset.x * sa + cellOffset.y * ca);
+
+                // Arrow shaft
+                float shaftLen = arrowSize * 0.8 * gWind;
+                float shaftW = arrowSize * 0.06;
+                float shaft = step(abs(rotOff.y), shaftW) * step(-shaftLen * 0.3, rotOff.x)
+                            * step(rotOff.x, shaftLen * 0.7);
+
+                // Arrow head
+                float headX = rotOff.x - shaftLen * 0.5;
+                float headW = arrowSize * 0.2 * (1.0 - smoothstep(0.0, arrowSize * 0.3, headX));
+                float head = step(abs(rotOff.y), headW) * step(0.0, headX)
+                           * step(headX, arrowSize * 0.3);
+
+                float arrow = max(shaft, head);
+                if (arrow > 0.0) {
+                    vec3 arrowCol = vec3(0.90, 0.90, 0.95);
+                    color = mix(color, arrowCol, arrow * 0.6 * gWind);
+                }
+            }
+        }
+    }
+
+)" R"(
+
+    // ══════════════════════════════════════════════════════════
+    // ── MODE 5: TRADE FLOW (enhanced parchment + flowing dots)
+    // ══════════════════════════════════════════════════════════
+    if (u_display_mode == 5) {
+        if (elevation < 1.0) {
+            color = vec3(0.04, 0.06, 0.12);
+        } else {
+            // Dark parchment background with texture
+            vec3 parchment = vec3(0.14, 0.12, 0.09);
+            float parchTex = medFbm(uv * 30.0, 3);
+            parchment += (parchTex - 0.5) * 0.04;
+            // Faint terrain contours
+            float contour = fract(elevation / 50.0);
+            contour = smoothstep(0.0, 0.05, contour) * smoothstep(0.1, 0.05, contour);
+            parchment += contour * 0.06;
+            color = parchment;
+        }
+
+        // Glow at market town nodes
+        for (int si = 0; si < u_settlement_count; si++) {
+            float sType = u_settlement_pos[si].z;
+            int st = int(sType + 0.5);
+            if (st == 1 || st == 2 || st == 3) { // market, city, port
+                vec2 sp = u_settlement_pos[si].xy;
+                float d = length(uv - sp);
+                float nodeGlow = smoothstep(0.02, 0.003, d);
+                vec3 glowCol = vec3(0.90, 0.70, 0.20);
+                color = mix(color, glowCol, nodeGlow * 0.5);
+            }
+        }
+
+        // Draw animated flowing dots along trade segments
         for (int i = 0; i < u_trade_count; i++) {
             vec2 tA = u_trade_seg[i].xy;
             vec2 tB = u_trade_seg[i].zw;
             float vol = u_trade_info[i].x;
             float dir = u_trade_info[i].y;
 
-            // Flip direction if negative
             if (dir < 0.0) {
-                vec2 tmp = tA;
-                tA = tB;
-                tB = tmp;
+                vec2 tmp = tA; tA = tB; tB = tmp;
             }
 
-            // Distance from pixel to trade segment
             vec2 ab = tB - tA;
             float len2 = dot(ab, ab);
             if (len2 < 0.000001) continue;
@@ -832,72 +1200,114 @@ void main() {
             vec2 proj = tA + t * ab;
             float d = length(uv - proj);
 
-            // Arrow width proportional to volume (clamped)
             float width = 0.002 + 0.001 * clamp(vol / 50.0, 0.0, 3.0);
 
-            if (d < width) {
-                // Animated flow: pulsing dots moving along the segment
+)" R"(
+
+            if (d < width * 1.5) {
                 float segLen = sqrt(len2);
-                float animSpeed = 2.0;
-                float phase = t * segLen * 80.0 - float(u_tick) * animSpeed * 0.1;
-                float pulse = 0.5 + 0.5 * sin(phase);
+                float edge = smoothstep(width, width * 0.2, d);
 
-                // Brightness proportional to trade volume
+                // Flowing dots: discrete dots moving along the route
+                float dotSpacing = 0.02;
+                float animPhase = t * segLen - float(u_tick) * 0.003;
+                float dotPattern = fract(animPhase / dotSpacing);
+                float dotPulse = smoothstep(0.3, 0.5, dotPattern) * (1.0 - smoothstep(0.5, 0.7, dotPattern));
+
+                // Color by trade good type (use hash of segment endpoints)
+                float goodType = medHash(tA * 100.0 + tB * 50.0);
+                vec3 tradeCol;
+                if (goodType < 0.25) {
+                    tradeCol = vec3(0.85, 0.75, 0.20); // grain: gold
+                } else if (goodType < 0.50) {
+                    tradeCol = vec3(0.70, 0.35, 0.15); // wool: russet
+                } else if (goodType < 0.75) {
+                    tradeCol = vec3(0.50, 0.55, 0.65); // metal: silver-blue
+                } else {
+                    tradeCol = vec3(0.55, 0.25, 0.55); // cloth: purple
+                }
+
                 float brightness = clamp(vol / 30.0, 0.1, 1.0);
-                float edge = smoothstep(width, width * 0.3, d);
 
-                // Gold color for trade routes
-                vec3 tradeColor = mix(vec3(0.6, 0.3, 0.1), vec3(1.0, 0.8, 0.2), brightness);
-                tradeColor *= (0.5 + 0.5 * pulse);
-                color = mix(color, tradeColor, edge * brightness);
+                // Outer glow of route
+                float outerGlow = smoothstep(width * 1.5, width * 0.5, d);
+                color = mix(color, tradeCol * 0.3, outerGlow * brightness * 0.3);
+
+                // Flowing dots
+                color = mix(color, tradeCol * (0.6 + 0.4 * dotPulse),
+                           edge * brightness * (0.4 + 0.6 * dotPulse));
             }
         }
     }
 
-    // ── MODE 6: WEALTH ──────────────────────────────────────────
+)" R"(
+
+    // ══════════════════════════════════════════════════════════
+    // ── MODE 6: WEALTH (enhanced with gold glow + coin piles)
+    // ══════════════════════════════════════════════════════════
     if (u_display_mode == 6) {
         if (elevation < 1.0) {
-            color = vec3(0.05, 0.08, 0.15);
+            color = vec3(0.04, 0.06, 0.12);
         } else {
-            // Interpolate wealth between settlements for a heatmap effect
+            // Interpolate wealth between settlements
             float totalWeight = 0.0;
             float weightedWealth = 0.0;
 
             for (int i = 0; i < u_settlement_count; i++) {
                 vec2 sPos = u_settlement_wealth[i].xy;
                 float sMoney = u_settlement_wealth[i].z;
-
                 float d = length(uv - sPos);
-                // Inverse-distance weighting with falloff
                 float w = 1.0 / (d * d * 2000.0 + 0.1);
                 totalWeight += w;
                 weightedWealth += w * sMoney;
             }
 
             float avgWealth = (totalWeight > 0.0) ? weightedWealth / totalWeight : 0.0;
-
-            // Map wealth to color: brown (poor) -> gold (rich)
-            // Normalize: ~100 = moderate, ~1000+ = very rich
             float wealthNorm = clamp(avgWealth / 500.0, 0.0, 1.0);
 
-            vec3 poor = vec3(0.3, 0.2, 0.1);    // brown
-            vec3 moderate = vec3(0.6, 0.5, 0.2); // amber
-            vec3 rich = vec3(0.9, 0.8, 0.2);     // gold
+            // Poor areas: grey-brown, rich: warm gold
+            vec3 poor = vec3(0.22, 0.18, 0.14);
+            vec3 moderate = vec3(0.50, 0.40, 0.18);
+            vec3 rich = vec3(0.85, 0.72, 0.18);
 
-            if (wealthNorm < 0.5) {
-                color = mix(poor, moderate, wealthNorm * 2.0);
-            } else {
-                color = mix(moderate, rich, (wealthNorm - 0.5) * 2.0);
+            float s1 = smoothstep(0.0, 0.4, wealthNorm);
+            float s2 = smoothstep(0.4, 0.8, wealthNorm);
+            color = mix(poor, moderate, s1);
+            color = mix(color, rich, s2);
+
+            // Coin pile sparkle effect near wealthy areas
+            if (wealthNorm > 0.3) {
+                float coinNoise = medHash(floor(uv * 400.0) + floor(float(u_tick) * 0.1));
+                float coinSparkle = step(0.96 - wealthNorm * 0.15, coinNoise);
+                color = mix(color, vec3(1.0, 0.92, 0.45), coinSparkle * wealthNorm * 0.6);
             }
+
+            // Texture variation
+            color += (medFbm(uv * 35.0, 3) - 0.5) * 0.06;
+        }
+
+        // Gold glow around rich settlements
+        for (int si = 0; si < u_settlement_count; si++) {
+            vec2 sp = u_settlement_wealth[si].xy;
+            float sMoney = u_settlement_wealth[si].z;
+            float wNorm = clamp(sMoney / 800.0, 0.0, 1.0);
+            float d = length(uv - sp);
+            float glowRad = 0.008 + 0.015 * wNorm;
+            float glow = smoothstep(glowRad, glowRad * 0.1, d);
+            vec3 goldGlow = vec3(0.95, 0.82, 0.20) * (0.8 + 0.2 * sin(float(u_tick) * 0.05));
+            color = mix(color, goldGlow, glow * wNorm * 0.5);
         }
     }
 
-    // ── MODE 7: FEUDAL TERRITORIES ──────────────────────────────
+)" R"(
+
+    // ══════════════════════════════════════════════════════════
+    // ── MODE 7: FEUDAL TERRITORIES ───────────────────────────
+    // ══════════════════════════════════════════════════════════
     if (u_display_mode == 7) {
         if (elevation < 1.0) {
             color = vec3(0.05, 0.08, 0.15);
         } else {
-            // Find the nearest settlement and use its lord's territory color
             float minDist = 999.0;
             int nearestLord = -1;
             int nearestType = 0;
@@ -909,7 +1319,6 @@ void main() {
                     minDist = d;
                     int lordIdx = int(u_settlement_feudal[i].z + 0.5);
                     int sType = int(u_settlement_feudal[i].w + 0.5);
-                    // If this is a lord itself (lord == -1 and type >= 1), use own index
                     if (lordIdx < 0 && sType >= 1) {
                         nearestLord = i;
                     } else {
@@ -920,12 +1329,11 @@ void main() {
             }
 
             vec3 tColor = territoryColor(nearestLord);
-            // Fade with distance for softer boundaries
             float fade = smoothstep(0.12, 0.02, minDist);
             color = mix(vec3(0.2, 0.2, 0.18), tColor, fade * 0.7);
         }
 
-        // Draw feudal connection lines (vassal to lord)
+        // Feudal connection lines
         for (int i = 0; i < u_settlement_count; i++) {
             int lordIdx = int(u_settlement_feudal[i].z + 0.5);
             if (lordIdx < 0 || lordIdx >= u_settlement_count) continue;
@@ -946,87 +1354,146 @@ void main() {
 
 )" R"(
 
-    // ── SETTLEMENT DOTS ──────────────────────────────────────
-    // Rendered in all modes
+    // ══════════════════════════════════════════════════════════
+    // ── SETTLEMENT RENDERING (all modes) ─────────────────────
+    // ══════════════════════════════════════════════════════════
     float dotAlpha = 0.0;
     vec3 dotColor = vec3(1.0);
+
     for (int i = 0; i < u_settlement_count; i++) {
         vec2 sPos = u_settlement_pos[i].xy;
         float sType = u_settlement_pos[i].z;
         float sPop  = u_settlement_pos[i].w;
+        int st = int(sType + 0.5);
 
-        // Dot radius scaled by population
-        // Villages: small, Cities: large
+        // Base radius by population
         float baseRadius = 0.003;
         float popScale = 0.001 * clamp(sPop / 500.0, 0.5, 5.0);
         float radius = baseRadius + popScale;
 
-        // In population mode, make dots bigger
-        if (u_display_mode == 3) {
-            radius *= 2.0;
-        }
-
-        // In feudal mode, make lord settlements larger
+        if (u_display_mode == 3) radius *= 2.0;
         if (u_display_mode == 7) {
             int lordIdx = int(u_settlement_feudal[i].z + 0.5);
-            int sTypeI = int(sType + 0.5);
-            // Lords are settlements with lord==-1 and type>=1
-            if (lordIdx < 0 && sTypeI >= 1) {
-                radius *= 2.5;
-            }
+            if (lordIdx < 0 && st >= 1) radius *= 2.5;
         }
 
         float d = length(uv - sPos);
-        if (d < radius) {
-            float edge = smoothstep(radius, radius * 0.5, d);
-            vec3 sColor = settlementColor(sType);
+        if (d >= radius * 1.5) continue;
 
-            // In wealth mode, color dots by money
-            if (u_display_mode == 6) {
-                float sMoney = u_settlement_wealth[i].z;
-                float wNorm = clamp(sMoney / 1000.0, 0.0, 1.0);
-                sColor = mix(vec3(0.4, 0.25, 0.1), vec3(1.0, 0.85, 0.15), wNorm);
-            }
+        vec2 localUV = (uv - sPos) / radius;
+        float edge = smoothstep(radius, radius * 0.4, d);
+        vec3 sColor = settlementColor(sType);
 
-            // In feudal mode, color by territory
-            if (u_display_mode == 7) {
-                int lordIdx = int(u_settlement_feudal[i].z + 0.5);
-                int sTypeI = int(sType + 0.5);
-                if (lordIdx < 0 && sTypeI >= 1) {
-                    sColor = vec3(1.0, 1.0, 1.0); // lord: white
-                } else {
-                    sColor = territoryColor(lordIdx);
+)" R"(
+
+        // ── Settlement shape by type (Mode 0 special rendering) ──
+        if (u_display_mode == 0) {
+            if (st == 0) {
+                // Village: small brown dots (cluster of 3-4 tiny dots)
+                float dotMask = 0.0;
+                for (int dd = 0; dd < 4; dd++) {
+                    vec2 off = vec2(medHash1(float(i * 4 + dd) * 7.1) - 0.5,
+                                    medHash1(float(i * 4 + dd) * 13.3) - 0.5) * 0.6;
+                    float dd2 = length(localUV - off);
+                    dotMask = max(dotMask, smoothstep(0.4, 0.15, dd2));
                 }
+                edge = dotMask;
+                sColor = vec3(0.55, 0.38, 0.20);
+            } else if (st == 1) {
+                // Market town: larger square shape
+                vec2 absL = abs(localUV);
+                float sq = max(absL.x, absL.y);
+                edge = smoothstep(0.7, 0.4, sq);
+                sColor = vec3(0.75, 0.62, 0.22);
+            } else if (st == 2) {
+                // City: walled circle with cross
+                float circle = smoothstep(0.85, 0.65, length(localUV));
+                float wall = smoothstep(0.9, 0.8, length(localUV))
+                           - smoothstep(0.8, 0.7, length(localUV));
+                float cross_ = step(abs(localUV.x), 0.08) * step(abs(localUV.y), 0.35);
+                cross_ += step(abs(localUV.y), 0.08) * step(abs(localUV.x), 0.35);
+                cross_ = min(cross_, 1.0);
+                edge = max(circle, wall * 0.8);
+                sColor = mix(vec3(0.82, 0.78, 0.70), vec3(0.90, 0.88, 0.50), cross_ * 0.6);
+            } else if (st == 3) {
+                // Port: circle with anchor shape
+                float circle = smoothstep(0.85, 0.55, length(localUV));
+                // Simplified anchor: vertical line + horizontal bar + curve
+                float anchorV = step(abs(localUV.x), 0.08) * step(-0.4, localUV.y) * step(localUV.y, 0.3);
+                float anchorH = step(abs(localUV.y + 0.15), 0.08) * step(abs(localUV.x), 0.35);
+                float anchor = min(anchorV + anchorH, 1.0);
+                edge = max(circle * 0.7, anchor * 0.9);
+                sColor = mix(vec3(0.25, 0.42, 0.75), vec3(0.85, 0.85, 0.90), anchor * 0.5);
+            } else if (st == 4) {
+                // Mine: pickaxe shape (X cross)
+                float pick1 = step(abs(localUV.x - localUV.y), 0.12) * step(length(localUV), 0.7);
+                float pick2 = step(abs(localUV.x + localUV.y), 0.12) * step(length(localUV), 0.7);
+                float pick = min(pick1 + pick2, 1.0);
+                edge = max(smoothstep(0.7, 0.4, length(localUV)) * 0.5, pick * 0.8);
+                sColor = vec3(0.55, 0.50, 0.45);
             }
+        }
 
+)" R"(
+
+        // Override colors for wealth/feudal modes
+        if (u_display_mode == 6) {
+            float sMoney = u_settlement_wealth[i].z;
+            float wNorm = clamp(sMoney / 1000.0, 0.0, 1.0);
+            sColor = mix(vec3(0.4, 0.25, 0.1), vec3(1.0, 0.85, 0.15), wNorm);
+        }
+        if (u_display_mode == 7) {
+            int lordIdx = int(u_settlement_feudal[i].z + 0.5);
+            if (lordIdx < 0 && st >= 1) {
+                sColor = vec3(1.0, 1.0, 1.0);
+            } else {
+                sColor = territoryColor(lordIdx);
+            }
+        }
+
+        if (edge > dotAlpha) {
             dotColor = sColor;
-            dotAlpha = max(dotAlpha, edge);
+            dotAlpha = edge;
         }
     }
 
 )" R"(
 
-    // ── ROADS ────────────────────────────────────────────────
+    // ══════════════════════════════════════════════════════════
+    // ── ROADS (all modes) ────────────────────────────────────
+    // ══════════════════════════════════════════════════════════
     float roadAlpha = 0.0;
     for (int i = 0; i < u_road_count; i++) {
         vec2 rA = u_road_seg[i].xy;
         vec2 rB = u_road_seg[i].zw;
         float d = distToSegment(uv, rA, rB);
-        float roadWidth = 0.0015;
-        float road = smoothstep(roadWidth, roadWidth * 0.3, d);
+
+        // Road width varies: thin track (0.2 quality) to wide road (0.8)
+        // Encode quality as segment length proxy for now
+        float segLen = length(rB - rA);
+        float quality = clamp(segLen * 10.0, 0.2, 0.8);
+        float roadWidth = 0.0008 + 0.0015 * quality;
+
+        float road = smoothstep(roadWidth, roadWidth * 0.2, d);
         roadAlpha = max(roadAlpha, road);
     }
-    // Draw roads (brown, semi-transparent behind settlements)
-    vec3 roadColor = vec3(0.45, 0.35, 0.2);
-    color = mix(color, roadColor, roadAlpha * 0.5);
 
-    // Draw settlement dots on top
+    // Road rendering: brown path
+    vec3 roadColor = vec3(0.42, 0.35, 0.22);
+    if (u_display_mode == 0) {
+        // Terrain mode: roads have slight texture
+        roadColor += (medHash(uv * 800.0) - 0.5) * 0.04;
+    }
+    color = mix(color, roadColor, roadAlpha * 0.55);
+
+    // Settlement dots on top
     color = mix(color, dotColor, dotAlpha);
 
     // ── OUTPUT ───────────────────────────────────────────────
     imageStore(outTex, px, vec4(color, 1.0));
 }
 )";
+    return s.str();
 }
 
 // ── River shader (Phase 1: rivers embedded in terrain gen, this is a stub) ──
