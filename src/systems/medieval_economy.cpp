@@ -271,7 +271,7 @@ void MedievalEconomy::placeSettlements() {
 
             if (cell.isCoast) coastCells.push_back(cell);
             if (cell.isRiver) riverCells.push_back(cell);
-            if (cell.fertility > 0.4f && !cell.isHighland) fertileCells.push_back(cell);
+            if (cell.fertility > 0.2f && !cell.isHighland) fertileCells.push_back(cell);
             if (cell.geology > 0.1f && cell.isHighland) oreCells.push_back(cell);
         }
     }
@@ -360,7 +360,7 @@ void MedievalEconomy::placeSettlements() {
         return s;
     };
 
-    float minSpacing = 8.0f / m_gridRes; // minimum spacing between settlements in UV
+    float minSpacing = 8.0f / m_gridRes;
 
     // 1. Place ~15 coastal ports at natural harbours
     {
@@ -397,8 +397,7 @@ void MedievalEconomy::placeSettlements() {
 
     // 3. Place ~20 market towns at fertile areas (preferring river crossings)
     {
-        // Prefer cells that are both fertile and near rivers
-        auto sorted = fertileCells;
+        auto sorted = fertileCells.empty() ? allLandCells : fertileCells;
         std::sort(sorted.begin(), sorted.end(),
             [](const CellInfo& a, const CellInfo& b) {
                 float scoreA = a.fertility + (a.isRiver ? 0.5f : 0.0f);
@@ -418,7 +417,7 @@ void MedievalEconomy::placeSettlements() {
 
     // 4. Place ~3 cities at major positions (most fertile + well-connected)
     {
-        auto sorted = fertileCells;
+        auto sorted = fertileCells.empty() ? allLandCells : fertileCells;
         std::sort(sorted.begin(), sorted.end(),
             [](const CellInfo& a, const CellInfo& b) {
                 float scoreA = a.fertility * 2.0f + (a.isRiver ? 1.0f : 0.0f);
@@ -438,12 +437,14 @@ void MedievalEconomy::placeSettlements() {
 
     // 5. Fill remaining with ~150 villages in fertile areas
     {
-        // Shuffle to avoid clustering at the most fertile spot
-        auto candidates = fertileCells;
+        // Use all land cells if no fertile cells found
+        auto candidates = fertileCells.empty() ? allLandCells : fertileCells;
         // Simple pseudo-shuffle using seed
-        for (size_t i = candidates.size() - 1; i > 0; i--) {
-            size_t j = ((size_t)m_seed * 2654435761u + i) % (i + 1);
-            std::swap(candidates[i], candidates[j]);
+        if (candidates.size() > 1) {
+            for (size_t i = candidates.size() - 1; i > 0; i--) {
+                size_t j = ((size_t)m_seed * 2654435761u + i) % (i + 1);
+                std::swap(candidates[i], candidates[j]);
+            }
         }
 
         int placed = 0;
@@ -924,6 +925,7 @@ void MedievalEconomy::dispatchCompute(int w, int h) {
 
     // First-time setup: allocate textures, compile shaders
     if (!m_terrainTex) {
+        // First-time setup
         allocateTextures();
         compileTerrain();
         compileLayer(MedEconLayer::Weather);

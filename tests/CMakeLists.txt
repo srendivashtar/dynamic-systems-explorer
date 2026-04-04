@@ -1,3 +1,12 @@
+add_executable(medieval_test
+    medieval_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/medieval_economy.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/medieval_shaders.cpp
+    ${CMAKE_SOURCE_DIR}/src/render/colormap.cpp
+)
+target_include_directories(medieval_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(medieval_test PRIVATE imgui_lib implot_lib glad_gl glfw glm::glm stb_lib)
+
 add_executable(diagnostic_test
     diagnostic_test.cpp
     ${CMAKE_SOURCE_DIR}/src/systems/lorenz.cpp
