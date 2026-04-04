@@ -45,6 +45,11 @@ struct Settlement {
     std::vector<float> roadQuality; // quality of each connection (0-1)
     bool isRiverPort;               // on navigable river
     bool isCoastalPort;             // on coast
+
+    // Phase 4: Disease tracking
+    bool diseaseActive = false;     // currently suffering from plague
+    int diseaseTicks = 0;           // ticks remaining in current plague
+    int immunityTicks = 0;          // ticks of immunity after plague
 };
 
 // ── GPU grid layers ──────────────────────────────────────────
@@ -69,6 +74,7 @@ enum class MedDisplayMode : int {
     WeatherView,
     TradeFlowView,
     WealthView,
+    FeudalView,
     COUNT
 };
 
@@ -79,7 +85,8 @@ static const char* MED_DISPLAY_MODE_NAMES[] = {
     "Population",
     "Weather",
     "Trade Flow",
-    "Wealth"
+    "Wealth",
+    "Feudal Territories"
 };
 
 // ── Medieval Economy Simulator ───────────────────────────────
@@ -155,6 +162,7 @@ private:
     GLuint m_tradeSSBO = 0;
     GLuint m_tradeInfoSSBO = 0;
     GLuint m_wealthSSBO = 0;
+    GLuint m_feudalSSBO = 0;
 
     // ── Terrain parameters ──
     int m_seed = 1066;
@@ -178,6 +186,26 @@ private:
     void coastalRiverTrade();
     void fullConsumption();
     void populationModel();
+
+    // ── Phase 3: Crafting, Buildings, Feudal ──
+    void craftGoods();
+    void buildInfrastructure();
+    void lordSpending();
+    void checkUpgrades();
+
+    // ── Phase 4: Social dynamics, disease, events ──
+    void socialPhase();
+    void diseasePhase();
+    void checkEvents();
+
+    // Phase 4: Event state
+    int m_badHarvestQuadrant = -1;  // which quadrant has bad harvest (-1 = none)
+    int m_badHarvestTicks = 0;      // ticks remaining for bad harvest
+    int m_lastBadHarvestTick = 0;   // tick of last bad harvest
+
+    // ── Phase 3: Feudal tracking ──
+    // Track how many ticks each village has met upgrade conditions
+    std::vector<int> m_upgradeProgress; // per-settlement counter for village->market upgrade
 
     // ── Trade flow tracking (for visualization) ──
     // Per road segment: net trade volume this tick (source→dest direction positive)

@@ -57,6 +57,7 @@ MedievalEconomy::~MedievalEconomy() {
     if (m_tradeSSBO) glDeleteBuffers(1, &m_tradeSSBO);
     if (m_tradeInfoSSBO) glDeleteBuffers(1, &m_tradeInfoSSBO);
     if (m_wealthSSBO) glDeleteBuffers(1, &m_wealthSSBO);
+    if (m_feudalSSBO) glDeleteBuffers(1, &m_feudalSSBO);
     for (int i = 0; i < NUM_MED_LAYERS; i++) {
         if (m_layerProgram[i]) glDeleteProgram(m_layerProgram[i]);
     }
@@ -170,6 +171,11 @@ void MedievalEconomy::reset() {
     m_terrainDirty = true;
     m_lastError.clear();
     m_settlements.clear();
+
+    // Reset Phase 4 event state
+    m_badHarvestQuadrant = -1;
+    m_badHarvestTicks = 0;
+    m_lastBadHarvestTick = 0;
 
     // Re-zero all layer textures
     if (m_layerTex[0][0]) {
@@ -888,6 +894,21 @@ void MedievalEconomy::compositeDisplay(int w, int h) {
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_wealthSSBO);
     }
 
+    // Feudal SSBO (Phase 3): xy=position, z=lord_index, w=type
+    {
+        std::vector<float> data(maxSettlements * 4, 0.0f);
+        for (int s = 0; s < maxSettlements; s++) {
+            data[s*4+0] = m_settlements[s].pos.x;
+            data[s*4+1] = m_settlements[s].pos.y;
+            data[s*4+2] = (float)m_settlements[s].lord;
+            data[s*4+3] = (float)m_settlements[s].type;
+        }
+        if (!m_feudalSSBO) glGenBuffers(1, &m_feudalSSBO);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_feudalSSBO);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, data.size()*sizeof(float), data.data(), GL_DYNAMIC_DRAW);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, m_feudalSSBO);
+    }
+
     glDispatchCompute((w + 15) / 16, (h + 15) / 16, 1);
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
     glActiveTexture(GL_TEXTURE0);
@@ -934,6 +955,9 @@ void MedievalEconomy::dispatchCompute(int w, int h) {
         // Place settlements on the new terrain
         placeSettlements();
         generateRoads();
+
+        // Initialize upgrade progress tracking (Phase 3)
+        m_upgradeProgress.assign(m_settlements.size(), 0);
 
         // Dispatch initial land use
         dispatchLayer(MedEconLayer::LandUse);
@@ -1130,11 +1154,36 @@ void MedievalEconomy::economicTick() {
     // 4. Coastal/river trade
     coastalRiverTrade();
 
-    // 5. Full consumption model
+    // 5. Craft goods (Phase 3)
+    craftGoods();
+
+    // 6. Full consumption model
     fullConsumption();
 
-    // 6. Population model
+    // 7. Population model
     populationModel();
+
+    // 8. Building construction (Phase 3)
+    buildInfrastructure();
+
+    // 9. Lord spending & tax collection (monthly, Phase 3)
+    if (m_tick % 30 == 0) {
+        lordSpending();
+    }
+
+    // 10. Settlement upgrades (Phase 3)
+    checkUpgrades();
+
+    // 11. Social phase: knowledge/skill spread + culture (Phase 4)
+    if (m_tick % 30 == 0) {
+        socialPhase();
+    }
+
+    // 12. Disease phase (Phase 4)
+    diseasePhase();
+
+    // 13. Events (Phase 4)
+    checkEvents();
 
     // Prevent goods from going negative
     for (auto& s : m_settlements) {
@@ -1537,6 +1586,269 @@ void MedievalEconomy::populationModel() {
     }
 }
 
+// ── Phase 3: Crafting ──────────────────────────────────────────────
+
+void MedievalEconomy::craftGoods() {
+    for (auto& s : m_settlements) {
+        // Only market towns (1) and cities (2) craft
+        if (s.type < 1) continue;
+
+        float craftSkill = s.skills[1]; // crafting skill
+
+        // ── Wool -> Cloth (weaving) ──
+        {
+            float woolAvail = s.goods[(int)Commodity::Wool];
+            if (woolAvail > 0.01f) {
+                float maxFromWool = woolAvail * 0.5f;
+                float maxFromPop = s.population * 0.01f;
+                float output = std::min(maxFromWool, maxFromPop) * craftSkill;
+                output = std::max(0.0f, output);
+                // Wool consumed = output / (0.5 * craftSkill) but capped to available
+                float woolUsed = (craftSkill > 0.001f) ? output / (0.5f * craftSkill) : 0.0f;
+                woolUsed = std::min(woolUsed, woolAvail);
+                s.goods[(int)Commodity::Wool] -= woolUsed;
+                s.goods[(int)Commodity::Cloth] += output;
+            }
+        }
+
+        // ── Iron + Timber -> Tools (smithing) ──
+        {
+            float ironAvail = s.goods[(int)Commodity::Iron];
+            float timberAvail = s.goods[(int)Commodity::Timber];
+            float smithy = s.buildings[2]; // smithy building level
+
+            if (ironAvail > 0.01f && timberAvail > 0.01f) {
+                float ironCap = ironAvail * 0.3f;
+                float timberCap = timberAvail * 0.2f;
+                float output = std::min(ironCap, timberCap)
+                             * craftSkill
+                             * (0.5f + smithy * 0.5f);
+                output = std::max(0.0f, output);
+                // Consume proportional inputs
+                float bottleneck = std::min(ironCap, timberCap);
+                float denom = bottleneck * craftSkill * (0.5f + smithy * 0.5f);
+                float scale = (denom > 0.001f) ? std::min(1.0f, output / denom) : 0.0f;
+                float ironUsed = ironAvail * 0.3f * scale;
+                float timberUsed = timberAvail * 0.2f * scale;
+                s.goods[(int)Commodity::Iron] -= ironUsed;
+                s.goods[(int)Commodity::Timber] -= timberUsed;
+                s.goods[(int)Commodity::Tools] += output;
+            }
+        }
+
+        // ── Barley -> Ale (brewing) ──
+        {
+            float barleyAvail = s.goods[(int)Commodity::Barley];
+            if (barleyAvail > 0.01f) {
+                float maxFromBarley = barleyAvail * 0.4f;
+                float maxFromPop = s.population * 0.005f;
+                float output = std::min(maxFromBarley, maxFromPop) * craftSkill;
+                output = std::max(0.0f, output);
+                float barleyUsed = (craftSkill > 0.001f) ? output / (0.4f * craftSkill) : 0.0f;
+                barleyUsed = std::min(barleyUsed, barleyAvail);
+                s.goods[(int)Commodity::Barley] -= barleyUsed;
+                s.goods[(int)Commodity::Ale] += output;
+            }
+        }
+    }
+}
+
+// ── Phase 3: Building Infrastructure ──────────────────────────────
+
+void MedievalEconomy::buildInfrastructure() {
+    for (auto& s : m_settlements) {
+        // Only settlements with a lord or free towns (cities/market towns) build
+        bool canBuild = (s.type >= 1) || (s.lord >= 0);
+        if (!canBuild) continue;
+
+        // Find the funder: if this settlement has a lord, the lord pays; else self-funded
+        Settlement* funder = nullptr;
+        if (s.lord >= 0 && s.lord < (int)m_settlements.size()) {
+            funder = &m_settlements[s.lord];
+        } else if (s.type >= 1) {
+            funder = &s;
+        }
+        if (!funder) continue;
+
+        // Build rate per tick when funded
+        float buildRate = 0.001f;
+        float stoneCost = 0.1f;   // stone per tick of construction
+        float timberCost = 0.1f;  // timber per tick of construction
+        float moneyCost = 0.5f;   // money per tick of construction
+
+        // Prioritize buildings: church(0) -> mill(1) -> smithy(2) -> market_hall(3) -> walls(4)
+        for (int b = 0; b < 5; b++) {
+            if (s.buildings[b] >= 1.0f) continue; // already fully built
+
+            // Check if funder has resources
+            if (funder->money < moneyCost) break;
+            if (funder->goods[(int)Commodity::Stone] < stoneCost) continue;
+            if (funder->goods[(int)Commodity::Timber] < timberCost) continue;
+
+            // Consume resources
+            funder->money -= moneyCost;
+            funder->goods[(int)Commodity::Stone] -= stoneCost;
+            funder->goods[(int)Commodity::Timber] -= timberCost;
+
+            // Increment building level
+            s.buildings[b] = std::min(1.0f, s.buildings[b] + buildRate);
+
+            // Apply building effects
+            switch (b) {
+                case 0: // Church: +culture, +health
+                    s.culture = std::min(1.0f, s.culture + 0.0001f);
+                    s.health = std::min(1.0f, s.health + 0.00005f);
+                    break;
+                case 1: // Mill: +farming_skill
+                    s.skills[0] = std::min(1.0f, s.skills[0] + 0.00005f);
+                    break;
+                case 2: // Smithy: already affects tool production via formula
+                    break;
+                case 3: // Market_hall: +trading_skill
+                    s.skills[2] = std::min(1.0f, s.skills[2] + 0.00005f);
+                    break;
+                case 4: // Walls: +military
+                    s.skills[3] = std::min(1.0f, s.skills[3] + 0.00005f);
+                    break;
+            }
+
+            // Only build one building per tick to distribute effort
+            break;
+        }
+    }
+}
+
+// ── Phase 3: Lord Spending & Tax Collection ───────────────────────
+
+void MedievalEconomy::lordSpending() {
+    // Tax collection: lords collect from controlled settlements
+    for (size_t i = 0; i < m_settlements.size(); i++) {
+        auto& s = m_settlements[i];
+        if (s.lord < 0 || s.lord >= (int)m_settlements.size()) continue;
+
+        auto& lord = m_settlements[s.lord];
+
+        // Calculate production value (sum of goods * prices)
+        float productionValue = 0.0f;
+        for (int g = 0; g < NUM_COMMODITIES; g++) {
+            productionValue += s.goods[g] * s.prices[g];
+        }
+
+        // Set tax rate based on lord type
+        if (lord.type == 2) {
+            s.taxRate = 0.15f; // cities tax at 15%
+        } else if (lord.type == 1) {
+            s.taxRate = 0.10f; // market towns tax at 10%
+        }
+
+        float tax = productionValue * s.taxRate;
+        // Take tax from settlement money (not goods directly)
+        float actualTax = std::min(tax, s.money * 0.5f); // don't drain more than half
+        s.money -= actualTax;
+        lord.money += actualTax;
+    }
+
+    // Crown customs: 0.05 on inter-city trade (approximated as periodic drain on cities)
+    for (auto& s : m_settlements) {
+        if (s.type == 2) {
+            float customs = s.money * 0.001f;
+            s.money -= customs;
+        }
+    }
+
+    // Lord spending priorities: food security > buildings > roads > military
+    for (size_t si = 0; si < m_settlements.size(); si++) {
+        auto& s = m_settlements[si];
+        // Only lords spend (cities and market towns that are free / top of hierarchy)
+        if (s.type < 1 || s.lord >= 0) continue; // only free lords
+
+        // Food security: buy food if low
+        float foodSupply = s.goods[(int)Commodity::Wheat]
+                         + s.goods[(int)Commodity::Barley];
+        float foodNeed = s.population * (WHEAT_CONSUME + BARLEY_CONSUME) * 30.0f; // 30 days reserve
+        if (foodSupply < foodNeed && s.money > 10.0f) {
+            float spend = std::min(s.money * 0.1f, 10.0f);
+            s.money -= spend;
+            s.goods[(int)Commodity::Wheat] += spend * 0.3f;
+        }
+
+        // Buildings: handled by buildInfrastructure() each tick
+
+        // Roads: improve road quality to controlled settlements
+        for (size_t c = 0; c < s.connections.size(); c++) {
+            if (c >= s.roadQuality.size()) break;
+            if (s.roadQuality[c] < 0.9f && s.money > 5.0f) {
+                s.money -= 0.1f;
+                s.roadQuality[c] = std::min(1.0f, s.roadQuality[c] + 0.0005f);
+                // Also improve the other end's matching connection
+                int other = s.connections[c];
+                if (other >= 0 && other < (int)m_settlements.size()) {
+                    for (size_t oc = 0; oc < m_settlements[other].connections.size(); oc++) {
+                        if (m_settlements[other].connections[oc] == (int)si) {
+                            if (oc < m_settlements[other].roadQuality.size()) {
+                                m_settlements[other].roadQuality[oc] = s.roadQuality[c];
+                            }
+                            break;
+                        }
+                    }
+                }
+                break; // only one road per month
+            }
+        }
+    }
+}
+
+// ── Phase 3: Settlement Upgrades ──────────────────────────────────
+
+void MedievalEconomy::checkUpgrades() {
+    // Ensure upgrade progress vector matches settlement count
+    if (m_upgradeProgress.size() != m_settlements.size()) {
+        m_upgradeProgress.resize(m_settlements.size(), 0);
+    }
+
+    for (size_t i = 0; i < m_settlements.size(); i++) {
+        auto& s = m_settlements[i];
+        if (s.type != 0) continue; // only villages can upgrade
+
+        // Check conditions: population > 60, money > 100, has road to existing market
+        bool hasMarketRoad = false;
+        for (int ci : s.connections) {
+            if (ci >= 0 && ci < (int)m_settlements.size() && m_settlements[ci].type >= 1) {
+                hasMarketRoad = true;
+                break;
+            }
+        }
+
+        bool meetsConditions = (s.population > 60 && s.money > 100.0f && hasMarketRoad);
+
+        if (meetsConditions) {
+            m_upgradeProgress[i]++;
+        } else {
+            // Decay progress slowly if conditions not met
+            m_upgradeProgress[i] = std::max(0, m_upgradeProgress[i] - 1);
+        }
+
+        // Upgrade after 100+ ticks of meeting conditions
+        if (m_upgradeProgress[i] >= 100) {
+            // Village -> Market Town
+            s.type = 1;
+            s.skills[2] = std::min(1.0f, s.skills[2] + 0.2f); // boost trading skill
+            s.buildings[3] = std::max(s.buildings[3], 0.1f);    // start with small market hall
+            m_upgradeProgress[i] = 0;
+
+            // Nearby unattached villages should now attach to this new market town
+            for (size_t j = 0; j < m_settlements.size(); j++) {
+                if (m_settlements[j].type == 0 && m_settlements[j].lord < 0) {
+                    float d = glm::length(s.pos - m_settlements[j].pos);
+                    if (d < 0.08f) {
+                        m_settlements[j].lord = (int)i;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ── Interaction ─────────────────────────────────────────────────
 
 void MedievalEconomy::onScroll(double, double yoff, bool, bool, bool) {
@@ -1687,5 +1999,248 @@ void MedievalEconomy::drawCustomUI() {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.3f, 0.3f, 1));
         ImGui::TextWrapped("Error: %s", m_lastError.c_str());
         ImGui::PopStyleColor();
+    }
+}
+
+// ── Phase 4: Social Phase — knowledge spread + culture ─────────
+
+void MedievalEconomy::socialPhase() {
+    int n = (int)m_settlements.size();
+    if (n == 0) return;
+
+    // ── Knowledge/skill spread along trade routes ──
+    // For each road connection with trade volume > 0,
+    // transfer skill differences weighted by trade volume
+    for (const auto& tf : m_tradeFlows) {
+        if (tf.volume <= 0.0f) continue;
+        if (tf.srcIdx < 0 || tf.srcIdx >= n) continue;
+        if (tf.dstIdx < 0 || tf.dstIdx >= n) continue;
+
+        auto& src = m_settlements[tf.srcIdx];
+        auto& dst = m_settlements[tf.dstIdx];
+
+        for (int s = 0; s < 4; s++) {
+            float diff = dst.skills[s] - src.skills[s];
+            float transfer = diff * tf.volume * 0.0005f;
+            // Higher skill settlement teaches lower
+            if (diff > 0.0f) {
+                src.skills[s] += transfer * 0.3f;
+            } else {
+                dst.skills[s] -= transfer * 0.3f;
+            }
+            // Clamp skills to [0, 1]
+            src.skills[s] = std::max(0.0f, std::min(1.0f, src.skills[s]));
+            dst.skills[s] = std::max(0.0f, std::min(1.0f, dst.skills[s]));
+        }
+    }
+
+    // ── Culture/literacy spread ──
+    // Culture spreads from settlements with churches (buildings[0] > 0.3)
+    for (int i = 0; i < n; i++) {
+        auto& src = m_settlements[i];
+        if (src.buildings[0] <= 0.3f) continue; // need church
+
+        for (size_t c = 0; c < src.connections.size(); c++) {
+            int di = src.connections[c];
+            if (di < 0 || di >= n) continue;
+            auto& dst = m_settlements[di];
+
+            float cultureDiff = src.culture - dst.culture;
+            if (cultureDiff > 0.0f) {
+                dst.culture += cultureDiff * 0.001f * src.buildings[0];
+                dst.culture = std::min(1.0f, dst.culture);
+            }
+        }
+    }
+
+    // ── Culture benefits: better tax compliance, less crime, more trade ──
+    // Higher culture slightly boosts health recovery
+    for (auto& s : m_settlements) {
+        s.health += s.culture * 0.0001f;
+        s.health = std::min(1.0f, s.health);
+    }
+}
+
+// ── Phase 4: Disease Phase — plague system ─────────────────────
+
+void MedievalEconomy::diseasePhase() {
+    int n = (int)m_settlements.size();
+    if (n == 0) return;
+
+    for (int i = 0; i < n; i++) {
+        auto& s = m_settlements[i];
+
+        // Decrement immunity
+        if (s.immunityTicks > 0) {
+            s.immunityTicks--;
+        }
+
+        // Handle active disease
+        if (s.diseaseActive) {
+            s.diseaseTicks--;
+            if (s.diseaseTicks <= 0) {
+                // Disease ends — grant immunity
+                s.diseaseActive = false;
+                s.diseaseTicks = 0;
+                s.immunityTicks = 1000;
+                // Health slowly recovers
+                s.health = std::min(1.0f, s.health + 0.05f);
+            } else {
+                // Ongoing disease: small daily population loss
+                // (Main hit was at onset; this is ongoing attrition)
+                float dailyLoss = 0.001f * (1.0f - s.health * 0.5f);
+                int lost = (int)(s.population * dailyLoss);
+                s.population = std::max(1, s.population - lost);
+
+                // Spread to connected settlements
+                for (size_t c = 0; c < s.connections.size(); c++) {
+                    int di = s.connections[c];
+                    if (di < 0 || di >= n) continue;
+                    auto& dst = m_settlements[di];
+                    if (dst.diseaseActive || dst.immunityTicks > 0) continue;
+
+                    // Spread probability proportional to road quality
+                    float roadQ = (c < s.roadQuality.size()) ? s.roadQuality[c] : 0.2f;
+                    float spreadChance = roadQ * 0.005f;
+                    // Simple deterministic pseudo-random based on tick + index
+                    float rng = std::fmod(std::sin((float)(m_tick * 127 + i * 311 + di * 73)) * 43758.5453f, 1.0f);
+                    rng = std::abs(rng);
+                    if (rng < spreadChance) {
+                        // Plague spreads!
+                        float severity = 0.1f + 0.3f * std::abs(std::fmod(
+                            std::sin((float)(m_tick * 53 + di * 97)) * 43758.5453f, 1.0f));
+                        float actualSeverity = severity * (1.0f - dst.health * 0.5f);
+                        int deaths = (int)(dst.population * actualSeverity);
+                        dst.population = std::max(1, dst.population - deaths);
+                        dst.diseaseActive = true;
+                        dst.diseaseTicks = 30;
+                        dst.health = std::max(0.0f, dst.health - 0.1f);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Check for new plague outbreak (only if not immune)
+        if (s.immunityTicks > 0) continue;
+
+        // plague_chance per year = population / 5000.0 * (1 - health) * trade_connections / 10.0
+        // Convert to per-tick: divide by 365
+        float tradeConnections = 0.0f;
+        for (const auto& tf : m_tradeFlows) {
+            if (tf.srcIdx == i || tf.dstIdx == i) {
+                tradeConnections += 1.0f;
+            }
+        }
+        float plagueChancePerYear = (float)s.population / 5000.0f
+                                  * (1.0f - s.health)
+                                  * tradeConnections / 10.0f;
+        float plagueChancePerTick = plagueChancePerYear / 365.0f;
+
+        // Deterministic pseudo-random check
+        float rng = std::fmod(std::sin((float)(m_tick * 199 + i * 457)) * 43758.5453f, 1.0f);
+        rng = std::abs(rng);
+        if (rng < plagueChancePerTick && s.population > 200) {
+            // Plague strikes!
+            float severity = 0.1f + 0.3f * std::abs(std::fmod(
+                std::sin((float)(m_tick * 67 + i * 131)) * 43758.5453f, 1.0f));
+            float actualSeverity = severity * (1.0f - s.health * 0.5f);
+            int deaths = (int)(s.population * actualSeverity);
+            s.population = std::max(1, s.population - deaths);
+            s.diseaseActive = true;
+            s.diseaseTicks = 30;
+            s.health = std::max(0.0f, s.health - 0.15f);
+        }
+    }
+}
+
+// ── Phase 4: Events System ─────────────────────────────────────
+
+void MedievalEconomy::checkEvents() {
+    int n = (int)m_settlements.size();
+    if (n == 0) return;
+
+    // ── Bad Harvest: every ~2500 ticks (7 years) ──
+    // Reduce agriculture yield to 0.2x for 100 ticks in a random quadrant
+    if (m_badHarvestTicks > 0) {
+        m_badHarvestTicks--;
+        // During bad harvest: reduce food production in affected quadrant
+        for (auto& s : m_settlements) {
+            bool inQuadrant = false;
+            switch (m_badHarvestQuadrant) {
+                case 0: inQuadrant = (s.pos.x < 0.5f && s.pos.y < 0.5f); break;
+                case 1: inQuadrant = (s.pos.x >= 0.5f && s.pos.y < 0.5f); break;
+                case 2: inQuadrant = (s.pos.x < 0.5f && s.pos.y >= 0.5f); break;
+                case 3: inQuadrant = (s.pos.x >= 0.5f && s.pos.y >= 0.5f); break;
+            }
+            if (inQuadrant) {
+                // Reduce wheat and barley production (applied as consumption of stored goods)
+                s.goods[(int)Commodity::Wheat] *= 0.995f;
+                s.goods[(int)Commodity::Barley] *= 0.995f;
+            }
+        }
+        if (m_badHarvestTicks <= 0) {
+            m_badHarvestQuadrant = -1;
+        }
+    } else if (m_tick > 0 && (m_tick - m_lastBadHarvestTick) > 2500) {
+        // Check if bad harvest triggers
+        float rng = std::abs(std::fmod(
+            std::sin((float)(m_tick * 337)) * 43758.5453f, 1.0f));
+        if (rng < 0.01f) { // ~1% chance per tick once cooldown passed
+            m_badHarvestQuadrant = (int)(rng * 40.0f) % 4;
+            m_badHarvestTicks = 100;
+            m_lastBadHarvestTick = m_tick;
+        }
+    }
+
+    // ── Innovation: every ~7000 ticks (20 years) ──
+    // Pick a random high-culture settlement, boost one skill by 0.1, spread to neighbors
+    if (m_tick > 0 && m_tick % 7000 == 0) {
+        // Find settlement with highest culture
+        int bestIdx = -1;
+        float bestCulture = 0.0f;
+        for (int i = 0; i < n; i++) {
+            if (m_settlements[i].culture > bestCulture) {
+                bestCulture = m_settlements[i].culture;
+                bestIdx = i;
+            }
+        }
+        if (bestIdx >= 0 && bestCulture > 0.2f) {
+            // Pick a random skill to boost based on tick
+            int skill = (m_tick / 7000) % 4;
+            m_settlements[bestIdx].skills[skill] = std::min(1.0f,
+                m_settlements[bestIdx].skills[skill] + 0.1f);
+            // Spread to neighbors at half strength
+            for (int ci : m_settlements[bestIdx].connections) {
+                if (ci >= 0 && ci < n) {
+                    m_settlements[ci].skills[skill] = std::min(1.0f,
+                        m_settlements[ci].skills[skill] + 0.05f);
+                }
+            }
+        }
+    }
+
+    // ── Market Charter: village -> market town upgrade ──
+    // When village meets criteria: pop>60, money>100, road to market
+    for (int i = 0; i < n; i++) {
+        auto& s = m_settlements[i];
+        if (s.type != 0) continue; // only villages
+
+        if (s.population > 60 && s.money > 100.0f) {
+            // Check if connected to a market
+            bool hasMarketConnection = false;
+            for (int ci : s.connections) {
+                if (ci >= 0 && ci < n && m_settlements[ci].type >= 1) {
+                    hasMarketConnection = true;
+                    break;
+                }
+            }
+            if (hasMarketConnection) {
+                // Upgrade to market town
+                s.type = 1;
+                s.buildings[3] = std::max(s.buildings[3], 0.2f); // market hall
+                s.skills[2] = std::max(s.skills[2], 0.3f); // trading skill
+            }
+        }
     }
 }

@@ -423,8 +423,15 @@ uniform sampler2D u_weather;
 uniform sampler2D u_agriculture;
 uniform sampler2D u_land_use;
 uniform sampler1D u_colormap;
-uniform int   u_display_mode;  // 0=terrain,1=food,2=land_use,3=population,4=weather,5=trade_flow,6=wealth
+uniform int   u_display_mode;  // 0=terrain,1=food,2=land_use,3=population,4=weather,5=trade_flow,6=wealth,7=feudal
 uniform ivec2 u_resolution;
+
+// 3D camera
+uniform int   u_view3d;
+uniform float u_cam_orbit;
+uniform float u_cam_tilt;
+uniform float u_cam_dist;
+uniform float u_cam_height;
 
 // Settlement/road/trade data via SSBOs (uniform arrays too large for GL limits)
 uniform int u_settlement_count;
@@ -445,6 +452,9 @@ layout(std430, binding = 3) buffer TradeInfoBuf {
 };
 layout(std430, binding = 4) buffer WealthBuf {
     vec4 u_settlement_wealth[]; // xy=position, z=money, w=unused
+};
+layout(std430, binding = 5) buffer FeudalBuf {
+    vec4 u_settlement_feudal[]; // xy=position, z=lord_index, w=type
 };
 
 // ── Helper: distance from point to line segment ──────────────
@@ -468,15 +478,193 @@ vec3 settlementColor(float sType) {
     return vec3(1.0, 0.0, 1.0);               // unknown: magenta
 }
 
+// ── Helper: distinct territory color from lord index ─────────
+vec3 territoryColor(int lordIdx) {
+    if (lordIdx < 0) return vec3(0.3, 0.3, 0.3); // free/unattached: grey
+    // Generate distinct colors using golden ratio hue spacing
+    float hue = fract(float(lordIdx) * 0.618033988749895);
+    float sat = 0.5 + 0.3 * fract(float(lordIdx) * 0.377);
+    float val = 0.6 + 0.2 * fract(float(lordIdx) * 0.721);
+    // HSV to RGB
+    float h = hue * 6.0;
+    float c = val * sat;
+    float x = c * (1.0 - abs(mod(h, 2.0) - 1.0));
+    float m = val - c;
+    vec3 rgb;
+    if      (h < 1.0) rgb = vec3(c, x, 0.0);
+    else if (h < 2.0) rgb = vec3(x, c, 0.0);
+    else if (h < 3.0) rgb = vec3(0.0, c, x);
+    else if (h < 4.0) rgb = vec3(0.0, x, c);
+    else if (h < 5.0) rgb = vec3(x, 0.0, c);
+    else              rgb = vec3(c, 0.0, x);
+    return rgb + m;
+}
+
+)" R"(
+
+// ── 3D terrain height helper ────────────────────────────────
+float medTerrainHeight(vec2 tuv) {
+    vec4 tv = texture(u_terrain, clamp(tuv, vec2(0.001), vec2(0.999)));
+    return tv.r * 0.0003;
+}
+
 )" R"(
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= u_grid_res || px.y >= u_grid_res) return;
 
+    float aspect3 = float(u_resolution.x) / max(float(u_resolution.y), 1.0);
+
+    // ── 3D RAY-MARCHED SCENIC VIEW ──────────────────────────
+    if (u_view3d == 1 && u_display_mode == 0) {
+        vec3 tgt = vec3(0.0, 0.05, 0.0);
+        float cx = sin(u_cam_orbit) * cos(u_cam_tilt) * u_cam_dist;
+        float cy = sin(u_cam_tilt) * u_cam_dist + u_cam_height;
+        float cz = cos(u_cam_orbit) * cos(u_cam_tilt) * u_cam_dist;
+        vec3 camPos = tgt + vec3(cx, cy, cz);
+
+        vec3 fwd = normalize(tgt - camPos);
+        vec3 rt = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
+        vec3 upv = cross(rt, fwd);
+
+        float fov = 0.8;
+        vec2 suv = vec2(float(px.x) / float(u_resolution.x) - 0.5,
+                        float(px.y) / float(u_resolution.y) - 0.5);
+        vec3 rd = normalize(fwd + rt * suv.x * aspect3 * fov + upv * suv.y * fov);
+
+        vec3 col = vec3(0.0);
+        bool hitT = false;
+        vec2 hUV = vec2(0.0);
+        float hDist = 0.0;
+
+        float mt = 0.01;
+        for (int i = 0; i < 128; i++) {
+            vec3 p = camPos + rd * mt;
+            vec2 tuv = p.xz + vec2(0.5);
+            if (tuv.x < 0.0 || tuv.x > 1.0 || tuv.y < 0.0 || tuv.y > 1.0) {
+                mt += 0.005;
+                if (mt > 3.0) break;
+                continue;
+            }
+            float th = medTerrainHeight(tuv);
+            if (p.y < th) {
+                float tLo = mt - 0.005;
+                float tHi = mt;
+                for (int r = 0; r < 8; r++) {
+                    float tMd = (tLo + tHi) * 0.5;
+                    vec3 pm = camPos + rd * tMd;
+                    vec2 muv = pm.xz + vec2(0.5);
+                    if (pm.y < medTerrainHeight(muv)) tHi = tMd;
+                    else tLo = tMd;
+                }
+                hDist = (tLo + tHi) * 0.5;
+                vec3 hp = camPos + rd * hDist;
+                hUV = hp.xz + vec2(0.5);
+                hitT = true;
+                break;
+            }
+            float ss = max(0.002, (p.y - th) * 0.5);
+            mt += ss;
+            if (mt > 3.0) break;
+        }
+
+)" R"(
+
+        if (hitT) {
+            vec2 huv = clamp(hUV, vec2(0.001), vec2(0.999));
+            vec4 tr3 = texture(u_terrain, huv);
+            vec4 wt3 = texture(u_weather, huv);
+            vec4 ag3 = texture(u_agriculture, huv);
+            vec4 lu3 = texture(u_land_use, huv);
+
+            float el3 = tr3.r;
+            float fr3 = tr3.a;
+            float sn3 = wt3.b;
+            float lu = lu3.r;
+            float gr3 = ag3.g;
+
+            if (el3 < 1.0) {
+                col = vec3(0.15, 0.25, 0.5);
+            } else {
+                vec3 low3 = vec3(0.3, 0.55, 0.2);
+                vec3 hig3 = vec3(0.55, 0.4, 0.25);
+                vec3 pk3  = vec3(0.6, 0.6, 0.55);
+                float b1 = smoothstep(0.0, 300.0, el3);
+                float b2 = smoothstep(300.0, 700.0, el3);
+                col = mix(low3, hig3, b1);
+                col = mix(col, pk3, b2);
+
+                bool isFld = (lu > 0.15 && lu < 0.25);
+                if (isFld) {
+                    float st = sin(huv.x * 200.0) * 0.5 + 0.5;
+                    st *= sin(huv.y * 150.0 + 1.5) * 0.5 + 0.5;
+                    if (gr3 > 0.8) {
+                        col = mix(col, vec3(0.85, 0.75, 0.3), 0.7 * st);
+                    } else if (gr3 < 0.2) {
+                        col = mix(col, vec3(0.4, 0.3, 0.15), 0.6);
+                    } else {
+                        col = mix(col, vec3(0.25, 0.5, 0.15), 0.5 * st);
+                    }
+                }
+                if (lu > 0.35 && lu < 0.45) {
+                    col = mix(col, vec3(0.35, 0.6, 0.25), 0.4);
+                }
+                col = mix(col, vec3(0.12, 0.3, 0.08), fr3 * 0.6);
+
+)" R"(
+
+                float eN3 = texture(u_terrain, huv + vec2(0.0, -1.0/float(u_grid_res))).r;
+                float eS3 = texture(u_terrain, huv + vec2(0.0,  1.0/float(u_grid_res))).r;
+                float eE3 = texture(u_terrain, huv + vec2( 1.0/float(u_grid_res), 0.0)).r;
+                float eW3 = texture(u_terrain, huv + vec2(-1.0/float(u_grid_res), 0.0)).r;
+                float av3 = (eN3 + eS3 + eE3 + eW3) * 0.25;
+                float rv3 = smoothstep(0.0, 15.0, av3 - el3);
+                col = mix(col, vec3(0.2, 0.4, 0.7), rv3 * 0.8);
+                col = mix(col, vec3(0.95, 0.95, 1.0), sn3 * 0.9);
+            }
+
+            float ep3 = 1.0 / float(u_grid_res);
+            float hL = medTerrainHeight(huv + vec2(-ep3, 0.0));
+            float hR = medTerrainHeight(huv + vec2( ep3, 0.0));
+            float hD = medTerrainHeight(huv + vec2(0.0, -ep3));
+            float hU = medTerrainHeight(huv + vec2(0.0,  ep3));
+            vec3 nm3 = normalize(vec3(hL - hR, 2.0 * ep3, hD - hU));
+
+            float dr3 = 2.0 * 3.14159265 * float(u_day_of_year) / 365.0 - 1.5707963;
+            float se3 = 0.4 + 0.3 * sin(dr3);
+            vec3 sd3 = normalize(vec3(0.5, se3, 0.3));
+            float df3 = max(dot(nm3, sd3), 0.0);
+            col *= (0.35 + 0.65 * df3);
+
+            for (int ri = 0; ri < u_road_count; ri++) {
+                float dR = distToSegment(huv, u_road_seg[ri].xy, u_road_seg[ri].zw);
+                col = mix(col, vec3(0.45, 0.35, 0.2),
+                    smoothstep(0.002, 0.0006, dR) * 0.6);
+            }
+            for (int si = 0; si < u_settlement_count; si++) {
+                vec2 sp = u_settlement_pos[si].xy;
+                float dS = length(huv - sp);
+                float sr = 0.004 + 0.001 * clamp(u_settlement_pos[si].w / 300.0, 0.5, 4.0);
+                if (dS < sr) {
+                    col = mix(col, settlementColor(u_settlement_pos[si].z),
+                        smoothstep(sr, sr * 0.3, dS) * 0.8);
+                }
+            }
+            col = mix(col, vec3(0.6, 0.65, 0.75), clamp(hDist / 2.0, 0.0, 1.0) * 0.5);
+        } else {
+            float sk = clamp(rd.y * 2.0 + 0.3, 0.0, 1.0);
+            col = mix(vec3(0.6, 0.65, 0.75), vec3(0.35, 0.5, 0.8), sk);
+        }
+        imageStore(outTex, px, vec4(col, 1.0));
+        return;
+    }
+
+)" R"(
+
+    // ── 2D VIEWS ────────────────────────────────────────────
     vec2 uv = (vec2(px) + 0.5) / float(u_grid_res);
 
-    // Sample all layers
     vec4 terrain = texture(u_terrain, uv);
     vec4 weather = texture(u_weather, uv);
     vec4 agri    = texture(u_agriculture, uv);
@@ -704,6 +892,58 @@ void main() {
         }
     }
 
+    // ── MODE 7: FEUDAL TERRITORIES ──────────────────────────────
+    if (u_display_mode == 7) {
+        if (elevation < 1.0) {
+            color = vec3(0.05, 0.08, 0.15);
+        } else {
+            // Find the nearest settlement and use its lord's territory color
+            float minDist = 999.0;
+            int nearestLord = -1;
+            int nearestType = 0;
+
+            for (int i = 0; i < u_settlement_count; i++) {
+                vec2 sPos = u_settlement_feudal[i].xy;
+                float d = length(uv - sPos);
+                if (d < minDist) {
+                    minDist = d;
+                    int lordIdx = int(u_settlement_feudal[i].z + 0.5);
+                    int sType = int(u_settlement_feudal[i].w + 0.5);
+                    // If this is a lord itself (lord == -1 and type >= 1), use own index
+                    if (lordIdx < 0 && sType >= 1) {
+                        nearestLord = i;
+                    } else {
+                        nearestLord = lordIdx;
+                    }
+                    nearestType = sType;
+                }
+            }
+
+            vec3 tColor = territoryColor(nearestLord);
+            // Fade with distance for softer boundaries
+            float fade = smoothstep(0.12, 0.02, minDist);
+            color = mix(vec3(0.2, 0.2, 0.18), tColor, fade * 0.7);
+        }
+
+        // Draw feudal connection lines (vassal to lord)
+        for (int i = 0; i < u_settlement_count; i++) {
+            int lordIdx = int(u_settlement_feudal[i].z + 0.5);
+            if (lordIdx < 0 || lordIdx >= u_settlement_count) continue;
+
+            vec2 vassalPos = u_settlement_feudal[i].xy;
+            vec2 lordPos = u_settlement_feudal[lordIdx].xy;
+
+            float d = distToSegment(uv, vassalPos, lordPos);
+            float lineWidth = 0.0012;
+            float line = smoothstep(lineWidth, lineWidth * 0.3, d);
+
+            if (line > 0.0) {
+                vec3 lineColor = territoryColor(lordIdx) * 0.8;
+                color = mix(color, lineColor, line * 0.4);
+            }
+        }
+    }
+
 )" R"(
 
     // ── SETTLEMENT DOTS ──────────────────────────────────────
@@ -726,6 +966,16 @@ void main() {
             radius *= 2.0;
         }
 
+        // In feudal mode, make lord settlements larger
+        if (u_display_mode == 7) {
+            int lordIdx = int(u_settlement_feudal[i].z + 0.5);
+            int sTypeI = int(sType + 0.5);
+            // Lords are settlements with lord==-1 and type>=1
+            if (lordIdx < 0 && sTypeI >= 1) {
+                radius *= 2.5;
+            }
+        }
+
         float d = length(uv - sPos);
         if (d < radius) {
             float edge = smoothstep(radius, radius * 0.5, d);
@@ -736,6 +986,17 @@ void main() {
                 float sMoney = u_settlement_wealth[i].z;
                 float wNorm = clamp(sMoney / 1000.0, 0.0, 1.0);
                 sColor = mix(vec3(0.4, 0.25, 0.1), vec3(1.0, 0.85, 0.15), wNorm);
+            }
+
+            // In feudal mode, color by territory
+            if (u_display_mode == 7) {
+                int lordIdx = int(u_settlement_feudal[i].z + 0.5);
+                int sTypeI = int(sType + 0.5);
+                if (lordIdx < 0 && sTypeI >= 1) {
+                    sColor = vec3(1.0, 1.0, 1.0); // lord: white
+                } else {
+                    sColor = territoryColor(lordIdx);
+                }
             }
 
             dotColor = sColor;
