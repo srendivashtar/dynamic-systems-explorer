@@ -52,6 +52,11 @@ MedievalEconomy::~MedievalEconomy() {
     if (m_terrainProgram) glDeleteProgram(m_terrainProgram);
     if (m_compositeProgram) glDeleteProgram(m_compositeProgram);
     if (m_displayTex) glDeleteTextures(1, &m_displayTex);
+    if (m_settlementSSBO) glDeleteBuffers(1, &m_settlementSSBO);
+    if (m_roadSSBO) glDeleteBuffers(1, &m_roadSSBO);
+    if (m_tradeSSBO) glDeleteBuffers(1, &m_tradeSSBO);
+    if (m_tradeInfoSSBO) glDeleteBuffers(1, &m_tradeInfoSSBO);
+    if (m_wealthSSBO) glDeleteBuffers(1, &m_wealthSSBO);
     for (int i = 0; i < NUM_MED_LAYERS; i++) {
         if (m_layerProgram[i]) glDeleteProgram(m_layerProgram[i]);
     }
@@ -796,32 +801,33 @@ void MedievalEconomy::compositeDisplay(int w, int h) {
     glUniform1f(glGetUniformLocation(m_compositeProgram, "u_cam_dist"), m_camDist);
     glUniform1f(glGetUniformLocation(m_compositeProgram, "u_cam_height"), m_camHeight);
 
-    // Upload settlement positions for rendering dots and roads
+    // Upload settlement/road/trade data via SSBOs (uniform arrays exceeded GL limits)
     int maxSettlements = std::min((int)m_settlements.size(), 256);
-    glUniform1i(glGetUniformLocation(m_compositeProgram, "u_settlement_count"),
-                 maxSettlements);
+    glUniform1i(glGetUniformLocation(m_compositeProgram, "u_settlement_count"), maxSettlements);
 
-    std::vector<float> settlementData(maxSettlements * 4, 0.0f);
-    for (int s = 0; s < maxSettlements; s++) {
-        settlementData[s * 4 + 0] = m_settlements[s].pos.x;
-        settlementData[s * 4 + 1] = m_settlements[s].pos.y;
-        settlementData[s * 4 + 2] = (float)m_settlements[s].type;
-        settlementData[s * 4 + 3] = (float)m_settlements[s].population;
-    }
-    GLint setLoc = glGetUniformLocation(m_compositeProgram, "u_settlement_pos");
-    if (setLoc >= 0) {
-        glUniform4fv(setLoc, maxSettlements, settlementData.data());
+    // Settlement positions SSBO
+    {
+        std::vector<float> data(maxSettlements * 4, 0.0f);
+        for (int s = 0; s < maxSettlements; s++) {
+            data[s*4+0] = m_settlements[s].pos.x;
+            data[s*4+1] = m_settlements[s].pos.y;
+            data[s*4+2] = (float)m_settlements[s].type;
+            data[s*4+3] = (float)m_settlements[s].population;
+        }
+        if (!m_settlementSSBO) glGenBuffers(1, &m_settlementSSBO);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_settlementSSBO);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, data.size()*sizeof(float), data.data(), GL_DYNAMIC_DRAW);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_settlementSSBO);
     }
 
-    // Upload road connections (pairs of settlement indices, packed as floats)
-    // Pack up to 512 road segments
+    // Road segments SSBO
     std::vector<float> roadData;
     roadData.reserve(512 * 4);
     int roadCount = 0;
     for (int s = 0; s < maxSettlements && roadCount < 512; s++) {
         for (size_t c = 0; c < m_settlements[s].connections.size() && roadCount < 512; c++) {
             int dest = m_settlements[s].connections[c];
-            if (dest < s) continue; // avoid duplicates
+            if (dest < s) continue;
             if (dest >= maxSettlements) continue;
             roadData.push_back(m_settlements[s].pos.x);
             roadData.push_back(m_settlements[s].pos.y);
@@ -831,55 +837,55 @@ void MedievalEconomy::compositeDisplay(int w, int h) {
         }
     }
     glUniform1i(glGetUniformLocation(m_compositeProgram, "u_road_count"), roadCount);
-    GLint roadLoc = glGetUniformLocation(m_compositeProgram, "u_road_seg");
-    if (roadLoc >= 0 && roadCount > 0) {
-        glUniform4fv(roadLoc, roadCount, roadData.data());
-    }
+    if (!m_roadSSBO) glGenBuffers(1, &m_roadSSBO);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_roadSSBO);
+    if (roadCount > 0)
+        glBufferData(GL_SHADER_STORAGE_BUFFER, roadData.size()*sizeof(float), roadData.data(), GL_DYNAMIC_DRAW);
+    else
+        glBufferData(GL_SHADER_STORAGE_BUFFER, 16, nullptr, GL_DYNAMIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_roadSSBO);
 
-    // Upload trade flow data for trade flow visualization (up to 256 flows)
-    // Each flow: xy=start UV, zw=end UV in one vec4, and volume+direction in another
+    // Trade flow SSBOs
     int maxFlows = std::min((int)m_tradeFlows.size(), 256);
     glUniform1i(glGetUniformLocation(m_compositeProgram, "u_trade_count"), maxFlows);
-
-    if (maxFlows > 0) {
-        std::vector<float> tradeSegData(maxFlows * 4, 0.0f);
-        std::vector<float> tradeInfoData(maxFlows * 4, 0.0f);
+    {
+        std::vector<float> segData(std::max(maxFlows, 1) * 4, 0.0f);
+        std::vector<float> infoData(std::max(maxFlows, 1) * 4, 0.0f);
         for (int t = 0; t < maxFlows; t++) {
             const auto& tf = m_tradeFlows[t];
             if (tf.srcIdx >= 0 && tf.srcIdx < (int)m_settlements.size() &&
                 tf.dstIdx >= 0 && tf.dstIdx < (int)m_settlements.size()) {
-                tradeSegData[t * 4 + 0] = m_settlements[tf.srcIdx].pos.x;
-                tradeSegData[t * 4 + 1] = m_settlements[tf.srcIdx].pos.y;
-                tradeSegData[t * 4 + 2] = m_settlements[tf.dstIdx].pos.x;
-                tradeSegData[t * 4 + 3] = m_settlements[tf.dstIdx].pos.y;
-                tradeInfoData[t * 4 + 0] = tf.volume;
-                tradeInfoData[t * 4 + 1] = tf.direction;
-                tradeInfoData[t * 4 + 2] = 0.0f;
-                tradeInfoData[t * 4 + 3] = 0.0f;
+                segData[t*4+0] = m_settlements[tf.srcIdx].pos.x;
+                segData[t*4+1] = m_settlements[tf.srcIdx].pos.y;
+                segData[t*4+2] = m_settlements[tf.dstIdx].pos.x;
+                segData[t*4+3] = m_settlements[tf.dstIdx].pos.y;
+                infoData[t*4+0] = tf.volume;
+                infoData[t*4+1] = tf.direction;
             }
         }
-        GLint tradeLoc = glGetUniformLocation(m_compositeProgram, "u_trade_seg");
-        if (tradeLoc >= 0) {
-            glUniform4fv(tradeLoc, maxFlows, tradeSegData.data());
-        }
-        GLint tradeInfoLoc = glGetUniformLocation(m_compositeProgram, "u_trade_info");
-        if (tradeInfoLoc >= 0) {
-            glUniform4fv(tradeInfoLoc, maxFlows, tradeInfoData.data());
-        }
+        if (!m_tradeSSBO) glGenBuffers(1, &m_tradeSSBO);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_tradeSSBO);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, segData.size()*sizeof(float), segData.data(), GL_DYNAMIC_DRAW);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_tradeSSBO);
+
+        if (!m_tradeInfoSSBO) glGenBuffers(1, &m_tradeInfoSSBO);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_tradeInfoSSBO);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, infoData.size()*sizeof(float), infoData.data(), GL_DYNAMIC_DRAW);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_tradeInfoSSBO);
     }
 
-    // Upload settlement wealth data for wealth visualization
-    // Pack as vec4: xy=position, z=money, w=0
-    std::vector<float> wealthData(maxSettlements * 4, 0.0f);
-    for (int s = 0; s < maxSettlements; s++) {
-        wealthData[s * 4 + 0] = m_settlements[s].pos.x;
-        wealthData[s * 4 + 1] = m_settlements[s].pos.y;
-        wealthData[s * 4 + 2] = m_settlements[s].money;
-        wealthData[s * 4 + 3] = 0.0f;
-    }
-    GLint wealthLoc = glGetUniformLocation(m_compositeProgram, "u_settlement_wealth");
-    if (wealthLoc >= 0) {
-        glUniform4fv(wealthLoc, maxSettlements, wealthData.data());
+    // Wealth SSBO
+    {
+        std::vector<float> data(maxSettlements * 4, 0.0f);
+        for (int s = 0; s < maxSettlements; s++) {
+            data[s*4+0] = m_settlements[s].pos.x;
+            data[s*4+1] = m_settlements[s].pos.y;
+            data[s*4+2] = m_settlements[s].money;
+        }
+        if (!m_wealthSSBO) glGenBuffers(1, &m_wealthSSBO);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_wealthSSBO);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, data.size()*sizeof(float), data.data(), GL_DYNAMIC_DRAW);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_wealthSSBO);
     }
 
     glDispatchCompute((w + 15) / 16, (h + 15) / 16, 1);

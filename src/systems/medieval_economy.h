@@ -150,6 +150,11 @@ private:
     // ── GPU state: display compositing ──
     GLuint m_displayTex = 0;
     GLuint m_compositeProgram = 0;
+    GLuint m_settlementSSBO = 0;
+    GLuint m_roadSSBO = 0;
+    GLuint m_tradeSSBO = 0;
+    GLuint m_tradeInfoSSBO = 0;
+    GLuint m_wealthSSBO = 0;
 
     // ── Terrain parameters ──
     int m_seed = 1066;

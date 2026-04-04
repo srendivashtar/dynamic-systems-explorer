@@ -426,21 +426,26 @@ uniform sampler1D u_colormap;
 uniform int   u_display_mode;  // 0=terrain,1=food,2=land_use,3=population,4=weather,5=trade_flow,6=wealth
 uniform ivec2 u_resolution;
 
-// Settlement data (max 256 settlements)
-uniform int   u_settlement_count;
-uniform vec4  u_settlement_pos[256];   // xy=position, z=type, w=population
-uniform vec4  u_road_seg[512];         // xy=start UV, zw=end UV
+// Settlement/road/trade data via SSBOs (uniform arrays too large for GL limits)
+uniform int u_settlement_count;
+uniform int u_road_count;
+uniform int u_trade_count;
 
-// Road count
-uniform int   u_road_count;
-
-// Trade flow data (max 256 flows)
-uniform int   u_trade_count;
-uniform vec4  u_trade_seg[256];   // xy=start UV, zw=end UV
-uniform vec4  u_trade_info[256];  // x=volume, y=direction (+1/-1), zw=unused
-
-// Settlement wealth data
-uniform vec4  u_settlement_wealth[256]; // xy=position, z=money, w=unused
+layout(std430, binding = 0) buffer SettlementBuf {
+    vec4 u_settlement_pos[];  // xy=position, z=type, w=population
+};
+layout(std430, binding = 1) buffer RoadBuf {
+    vec4 u_road_seg[];        // xy=start UV, zw=end UV
+};
+layout(std430, binding = 2) buffer TradeBuf {
+    vec4 u_trade_seg[];       // xy=start UV, zw=end UV
+};
+layout(std430, binding = 3) buffer TradeInfoBuf {
+    vec4 u_trade_info[];      // x=volume, y=direction, zw=unused
+};
+layout(std430, binding = 4) buffer WealthBuf {
+    vec4 u_settlement_wealth[]; // xy=position, z=money, w=unused
+};
 
 // ── Helper: distance from point to line segment ──────────────
 float distToSegment(vec2 p, vec2 a, vec2 b) {
