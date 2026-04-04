@@ -20,7 +20,7 @@ void App::init() {
     m_systems.push_back(std::make_unique<IslandSimulator>());
     m_systems.push_back(std::make_unique<MedievalEconomy>());
     m_systems.push_back(std::make_unique<ComplexFractal>());
-    m_currentSystem = 4; // start on fractal
+    m_currentSystem = 3; // start on medieval economy
 }
 
 void App::update() {
