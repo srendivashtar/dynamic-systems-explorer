@@ -115,13 +115,13 @@ void BeeColony::allocateTextures() {
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_beeSSBO);
     glBufferData(GL_SHADER_STORAGE_BUFFER, MAX_BEES * 48, beeZeros.data(), GL_DYNAMIC_DRAW);
 
-    // Flower uniform buffer (max 20 patches, 24 bytes each = 6 floats)
+    // Flower SSBO (max 20 patches, 32 bytes each = 8 floats = 2 vec4s)
     if (!m_flowerUBO) {
         glGenBuffers(1, &m_flowerUBO);
     }
-    std::vector<float> flowerZeros(MAX_FLOWERS * 6, 0.0f);
-    glBindBuffer(GL_UNIFORM_BUFFER, m_flowerUBO);
-    glBufferData(GL_UNIFORM_BUFFER, MAX_FLOWERS * 6 * sizeof(float),
+    std::vector<float> flowerZeros(MAX_FLOWERS * 8, 0.0f);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_flowerUBO);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, MAX_FLOWERS * 8 * sizeof(float),
                  flowerZeros.data(), GL_DYNAMIC_DRAW);
 }
 
@@ -192,6 +192,19 @@ void BeeColony::reset() {
     m_zoom = 1.0;
     m_centerX = 0.5;
     m_centerY = 0.5;
+
+    // Reset seasonal/event state
+    m_outsideTemp = 20.0f;
+    m_seasonFactor = 1.0f;
+    m_isRaining = false;
+    m_rainTicksLeft = 0;
+    m_activeEvent = ColonyEvent::None;
+    m_eventTicksLeft = 0;
+    m_lastWaspTick = 0;
+    m_lastBearTick = 0;
+    m_lastVarroaTick = 0;
+    m_varroaActive = false;
+    m_varroaTicksLeft = 0;
 
     // Re-zero hive textures
     if (m_hiveTex[0]) {
@@ -407,21 +420,371 @@ void BeeColony::updateFlowers() {
         m_flowers.push_back(patch);
     }
 
-    // Upload flower data to UBO
-    // Each patch: pos.x, pos.y, nectar, pollen, quality, known (6 floats)
-    std::vector<float> flowerData(MAX_FLOWERS * 6, 0.0f);
+    uploadFlowerData();
+}
+
+// ── Upload flower data to GPU SSBO ─────────────────────────────
+
+void BeeColony::uploadFlowerData() {
+    // Each patch: pos.x, pos.y, nectar, pollen, quality, known, pad, pad (8 floats = 2 vec4s)
+    std::vector<float> flowerData(MAX_FLOWERS * 8, 0.0f);
     for (int i = 0; i < std::min((int)m_flowers.size(), MAX_FLOWERS); i++) {
-        flowerData[i * 6 + 0] = m_flowers[i].pos.x;
-        flowerData[i * 6 + 1] = m_flowers[i].pos.y;
-        flowerData[i * 6 + 2] = m_flowers[i].nectar;
-        flowerData[i * 6 + 3] = m_flowers[i].pollen;
-        flowerData[i * 6 + 4] = m_flowers[i].quality;
-        flowerData[i * 6 + 5] = (float)m_flowers[i].known;
+        flowerData[i * 8 + 0] = m_flowers[i].pos.x;
+        flowerData[i * 8 + 1] = m_flowers[i].pos.y;
+        flowerData[i * 8 + 2] = m_flowers[i].nectar;
+        flowerData[i * 8 + 3] = m_flowers[i].pollen;
+        flowerData[i * 8 + 4] = m_flowers[i].quality;
+        flowerData[i * 8 + 5] = (float)m_flowers[i].known;
+        flowerData[i * 8 + 6] = 0.0f;
+        flowerData[i * 8 + 7] = 0.0f;
     }
 
-    glBindBuffer(GL_UNIFORM_BUFFER, m_flowerUBO);
-    glBufferSubData(GL_UNIFORM_BUFFER, 0, MAX_FLOWERS * 6 * sizeof(float),
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_flowerUBO);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, MAX_FLOWERS * 8 * sizeof(float),
                     flowerData.data());
+}
+
+// ── Per-tick flower regrowth + seasonal nectar ─────────────────
+
+void BeeColony::updateFlowerTick() {
+    // Seasonal factor: spring=1.0, summer=1.0, autumn=0.3, winter=0.0
+    static const float SEASON_FACTORS[] = {1.0f, 1.0f, 0.3f, 0.0f};
+    m_seasonFactor = SEASON_FACTORS[m_season];
+
+    for (auto& f : m_flowers) {
+        // Slow nectar regrowth (capped at quality * seasonFactor)
+        float maxNectar = f.quality * m_seasonFactor;
+        if (f.nectar < maxNectar) {
+            f.nectar = std::min(f.nectar + 0.001f, maxNectar);
+        } else {
+            // Decay toward seasonal max if above it (season change)
+            f.nectar = std::max(f.nectar - 0.002f, maxNectar);
+        }
+        // Pollen follows same pattern
+        float maxPollen = f.quality * m_seasonFactor;
+        if (f.pollen < maxPollen) {
+            f.pollen = std::min(f.pollen + 0.001f, maxPollen);
+        } else {
+            f.pollen = std::max(f.pollen - 0.002f, maxPollen);
+        }
+    }
+
+    // Upload updated flower data every 10 ticks (not every tick for perf)
+    if (m_tick % 10 == 0) {
+        uploadFlowerData();
+    }
+}
+
+// ── Seasonal weather update ────────────────────────────────────
+
+void BeeColony::updateSeason() {
+    m_season = (m_tick / 1000) % 4;
+
+    // Outside temperature: 20 + 10*sin(2*pi*tick/4000)
+    m_outsideTemp = 20.0f + 10.0f * std::sin(2.0f * 3.14159265f * m_tick / 4000.0f);
+
+    // Rain: random 50-tick periods during spring/autumn
+    if (m_rainTicksLeft > 0) {
+        m_rainTicksLeft--;
+        m_isRaining = true;
+        if (m_rainTicksLeft == 0) m_isRaining = false;
+    } else if (m_season == 0 || m_season == 2) {
+        // ~1% chance per tick to start rain during spring/autumn
+        std::mt19937 rng(m_tick * 7919 + 31337);
+        std::uniform_real_distribution<float> chance(0.0f, 1.0f);
+        if (chance(rng) < 0.01f) {
+            m_rainTicksLeft = 50;
+            m_isRaining = true;
+        }
+    } else {
+        m_isRaining = false;
+    }
+}
+
+// ── Predator attacks ───────────────────────────────────────────
+
+void BeeColony::updatePredators() {
+    std::mt19937 rng(m_tick * 6271 + 42);
+    std::uniform_real_distribution<float> chance(0.0f, 1.0f);
+
+    // Wasp attack: every ~500 ticks
+    if (m_tick - m_lastWaspTick >= 500 && chance(rng) < 0.05f) {
+        m_lastWaspTick = m_tick;
+
+        if (m_stats.guardCount < 5) {
+            // Wasps steal honey: reduce honey reserves via hive readback+modify
+            // Simplified: mark as event, actual honey reduction done in stats update
+            m_activeEvent = ColonyEvent::WaspAttack;
+            m_eventTicksLeft = 20;
+
+            // Read back hive and reduce some honey cells
+            if (m_hiveTex[0]) {
+                std::vector<float> hiveData(HIVE_SIZE * HIVE_SIZE * 4);
+                glBindTexture(GL_TEXTURE_2D, hiveReadTex());
+                glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, hiveData.data());
+
+                int stolen = 0;
+                for (int i = 0; i < HIVE_SIZE * HIVE_SIZE && stolen < 5; i++) {
+                    float type = hiveData[i * 4 + 0];
+                    float fill = hiveData[i * 4 + 1];
+                    if (std::abs(type - 0.2f) < 0.05f && fill > 0.3f) {
+                        hiveData[i * 4 + 1] = std::max(fill - 0.3f, 0.0f);
+                        stolen++;
+                    }
+                }
+
+                if (stolen > 0) {
+                    glBindTexture(GL_TEXTURE_2D, hiveReadTex());
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, HIVE_SIZE, HIVE_SIZE,
+                                    GL_RGBA, GL_FLOAT, hiveData.data());
+                }
+            }
+        } else if (m_stats.guardCount >= 5 && m_stats.guardCount <= 10) {
+            // Partial defense: some honey stolen
+            m_activeEvent = ColonyEvent::WaspAttack;
+            m_eventTicksLeft = 10;
+        }
+        // If guards > 10, wasps driven off — no effect
+    }
+
+    // Bear attack: every ~2000 ticks
+    if (m_tick - m_lastBearTick >= 2000 && chance(rng) < 0.02f) {
+        m_lastBearTick = m_tick;
+
+        if (m_stats.guardCount < 30) {
+            m_activeEvent = ColonyEvent::BearAttack;
+            m_eventTicksLeft = 30;
+
+            // Destroy 5-20 edge comb cells
+            if (m_hiveTex[0]) {
+                std::vector<float> hiveData(HIVE_SIZE * HIVE_SIZE * 4);
+                glBindTexture(GL_TEXTURE_2D, hiveReadTex());
+                glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, hiveData.data());
+
+                int destroyed = 0;
+                int maxDestroy = 5 + (30 - std::min(m_stats.guardCount, 30)) / 2;
+                maxDestroy = std::min(maxDestroy, 20);
+
+                // Destroy edge cells (within 30 cells of grid boundary)
+                for (int y = 0; y < HIVE_SIZE && destroyed < maxDestroy; y++) {
+                    for (int x = 0; x < HIVE_SIZE && destroyed < maxDestroy; x++) {
+                        int edgeDist = std::min({x, y, HIVE_SIZE - 1 - x, HIVE_SIZE - 1 - y});
+                        if (edgeDist > 30) continue;
+                        int idx = (y * HIVE_SIZE + x) * 4;
+                        float type = hiveData[idx + 0];
+                        if (type > 0.05f && std::abs(type - 0.0f) > 0.05f) {
+                            hiveData[idx + 0] = 0.0f; // empty
+                            hiveData[idx + 1] = 0.0f;
+                            hiveData[idx + 3] = 0.0f;
+                            destroyed++;
+                        }
+                    }
+                }
+
+                if (destroyed > 0) {
+                    glBindTexture(GL_TEXTURE_2D, hiveReadTex());
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, HIVE_SIZE, HIVE_SIZE,
+                                    GL_RGBA, GL_FLOAT, hiveData.data());
+                }
+            }
+        }
+        // If guards >= 30, bear driven off — no effect
+    }
+
+    // Event timeout
+    if (m_eventTicksLeft > 0) {
+        m_eventTicksLeft--;
+        if (m_eventTicksLeft == 0 && m_activeEvent != ColonyEvent::VarroaMite
+                                  && m_activeEvent != ColonyEvent::Robbing) {
+            m_activeEvent = ColonyEvent::None;
+        }
+    }
+}
+
+// ── Colony events: swarming, varroa, robbing ───────────────────
+
+void BeeColony::updateEvents() {
+    std::mt19937 rng(m_tick * 3571 + 9973);
+    std::uniform_real_distribution<float> chance(0.0f, 1.0f);
+
+    // Swarming: population > 5000 AND honey > 60% capacity
+    if (m_stats.totalPopulation > 5000 && m_stats.honeyCapacity > 0.0f) {
+        float honeyPct = m_stats.honeyReserves / std::max(m_stats.honeyCapacity, 1.0f);
+        if (honeyPct > 0.6f) {
+            m_activeEvent = ColonyEvent::Swarming;
+            m_eventTicksLeft = 50;
+
+            // Half the bees "leave" (mark as dead by zeroing energy)
+            if (m_beeSSBO && m_activeBees > 0) {
+                std::vector<float> beeData(m_activeBees * 12);
+                glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_beeSSBO);
+                glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
+                                   m_activeBees * 48, beeData.data());
+
+                int killed = 0;
+                int target = m_stats.totalPopulation / 2;
+                for (int i = 1; i < m_activeBees && killed < target; i++) {
+                    float* b = &beeData[i * 12];
+                    int flagsInt = (int)b[11];
+                    bool alive = (flagsInt & 4) != 0;
+                    int role = (int)b[4];
+                    if (alive && role != 6) { // don't kill queen
+                        b[6] = 0.0f;  // energy = 0
+                        b[11] = (float)(flagsInt & ~4); // clear alive flag
+                        killed++;
+                    }
+                }
+
+                glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_beeSSBO);
+                glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
+                                m_activeBees * 48, beeData.data());
+            }
+        }
+    }
+
+    // Varroa mite: random onset every ~3000 ticks, lasts 500 ticks
+    if (!m_varroaActive && m_tick - m_lastVarroaTick >= 3000 && chance(rng) < 0.02f) {
+        m_varroaActive = true;
+        m_varroaTicksLeft = 500;
+        m_lastVarroaTick = m_tick;
+        m_activeEvent = ColonyEvent::VarroaMite;
+        m_eventTicksLeft = 500;
+    }
+    if (m_varroaActive) {
+        m_varroaTicksLeft--;
+        if (m_varroaTicksLeft <= 0) {
+            m_varroaActive = false;
+            if (m_activeEvent == ColonyEvent::VarroaMite) {
+                m_activeEvent = ColonyEvent::None;
+                m_eventTicksLeft = 0;
+            }
+        }
+    }
+
+    // Robbing: if colony is weak (pop < 200) AND flowers depleted
+    if (m_stats.totalPopulation < 200 && m_stats.totalPopulation > 0) {
+        bool flowersExhausted = true;
+        for (const auto& f : m_flowers) {
+            if (f.nectar > 0.1f) { flowersExhausted = false; break; }
+        }
+        if (flowersExhausted) {
+            m_activeEvent = ColonyEvent::Robbing;
+            m_eventTicksLeft = 100;
+
+            // Lose honey at 0.01/tick — reduce one honey cell per tick
+            if (m_hiveTex[0]) {
+                std::vector<float> hiveData(HIVE_SIZE * HIVE_SIZE * 4);
+                glBindTexture(GL_TEXTURE_2D, hiveReadTex());
+                glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, hiveData.data());
+
+                for (int i = 0; i < HIVE_SIZE * HIVE_SIZE; i++) {
+                    float type = hiveData[i * 4 + 0];
+                    float fill = hiveData[i * 4 + 1];
+                    if (std::abs(type - 0.2f) < 0.05f && fill > 0.01f) {
+                        hiveData[i * 4 + 1] = std::max(fill - 0.01f, 0.0f);
+                        break; // only one cell per tick
+                    }
+                }
+
+                glBindTexture(GL_TEXTURE_2D, hiveReadTex());
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, HIVE_SIZE, HIVE_SIZE,
+                                GL_RGBA, GL_FLOAT, hiveData.data());
+            }
+        }
+    }
+}
+
+// ── Colony statistics readback ─────────────────────────────────
+
+void BeeColony::updateColonyStats() {
+    // Only update every 50 ticks during simulation (not every tick)
+    if (m_tick % 50 != 0) return;
+
+    if (!m_beeSSBO || m_activeBees <= 0) return;
+
+    std::vector<float> beeData(m_activeBees * 12);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_beeSSBO);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, m_activeBees * 48, beeData.data());
+
+    // Reset counts
+    ColonyStats newStats = {};
+
+    for (int i = 0; i < m_activeBees; i++) {
+        float* b = &beeData[i * 12];
+        int flagsInt = (int)b[11];
+        bool alive = (flagsInt & 4) != 0;
+        if (!alive) continue;
+
+        int role = (int)b[4];
+        newStats.totalPopulation++;
+
+        switch (role) {
+            case 0: newStats.foragerCount++; break;
+            case 1: newStats.nurseCount++;   break;
+            case 2: newStats.builderCount++; break;
+            case 3: newStats.guardCount++;   break;
+            case 4: newStats.heaterCount++;  break;
+            case 5: newStats.scoutCount++;   break;
+            case 7: newStats.droneCount++;   break;
+            default: break;
+        }
+    }
+
+    // Read back hive for honey/brood/temperature stats
+    if (m_hiveTex[0]) {
+        std::vector<float> hiveData(HIVE_SIZE * HIVE_SIZE * 4);
+        glBindTexture(GL_TEXTURE_2D, hiveReadTex());
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, hiveData.data());
+
+        float honeySum = 0.0f, pollenSum = 0.0f, tempSum = 0.0f;
+        int broodCells = 0, combCells = 0, tempCells = 0, honeyCells = 0;
+
+        for (int i = 0; i < HIVE_SIZE * HIVE_SIZE; i++) {
+            float type = hiveData[i * 4 + 0];
+            float fill = hiveData[i * 4 + 1];
+            float temp = hiveData[i * 4 + 2];
+
+            if (type > 0.05f) combCells++;
+
+            if (std::abs(type - 0.2f) < 0.05f) {
+                honeySum += fill;
+                honeyCells++;
+            }
+            if (std::abs(type - 0.4f) < 0.05f) {
+                pollenSum += fill;
+            }
+            if (type >= 0.55f && type <= 0.75f) {
+                broodCells++;
+                tempSum += temp;
+                tempCells++;
+            }
+        }
+
+        newStats.honeyReserves = honeySum;
+        newStats.pollenReserves = pollenSum;
+        newStats.broodCount = broodCells;
+        newStats.combCells = combCells;
+        newStats.avgTemperature = (tempCells > 0) ? tempSum / tempCells : 0.0f;
+        newStats.honeyCapacity = (float)honeyCells; // each honey cell can hold 1.0
+    }
+
+    m_stats = newStats;
+}
+
+// ── Orchestrate all CPU per-tick logic ─────────────────────────
+
+void BeeColony::cpuTickLogic() {
+    updateSeason();
+    updateFlowerTick();
+
+    // Update stats periodically for predator/event decisions
+    updateColonyStats();
+
+    // Predators and events only run outside preseed and not every tick
+    if (!m_preseeding && m_tick % 10 == 0) {
+        updatePredators();
+        updateEvents();
+    }
 }
 
 // ── Shader compilation ──────────────────────────────────────────
@@ -474,7 +837,7 @@ void BeeColony::compositeDisplay(int w, int h) {
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_beeSSBO);
 
     // Bind flower UBO at binding point 1
-    glBindBufferBase(GL_UNIFORM_BUFFER, 1, m_flowerUBO);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_flowerUBO);
 
     // Uniforms
     glUniform1i(glGetUniformLocation(m_compositeProgram, "u_hive_size"), HIVE_SIZE);
@@ -483,9 +846,31 @@ void BeeColony::compositeDisplay(int w, int h) {
     glUniform1f(glGetUniformLocation(m_compositeProgram, "u_zoom"), (float)m_zoom);
     glUniform1i(glGetUniformLocation(m_compositeProgram, "u_display_mode"), (int)m_displayMode);
     glUniform1i(glGetUniformLocation(m_compositeProgram, "u_tick"), m_tick);
-    glUniform1i(glGetUniformLocation(m_compositeProgram, "u_active_bees"), m_activeBees);
+    glUniform1i(glGetUniformLocation(m_compositeProgram, "u_bee_count"), m_activeBees);
     glUniform1i(glGetUniformLocation(m_compositeProgram, "u_flower_count"), (int)m_flowers.size());
     glUniform1f(glGetUniformLocation(m_compositeProgram, "u_target_temp"), m_targetTemp);
+
+    // Phase 3-4 uniforms for stats display
+    glUniform1i(glGetUniformLocation(m_compositeProgram, "u_season"), m_season);
+    glUniform1f(glGetUniformLocation(m_compositeProgram, "u_outside_temp"), m_outsideTemp);
+    glUniform1i(glGetUniformLocation(m_compositeProgram, "u_is_raining"), m_isRaining ? 1 : 0);
+    glUniform1i(glGetUniformLocation(m_compositeProgram, "u_active_event"), (int)m_activeEvent);
+
+    // Colony stats as uniforms for Mode 4
+    glUniform1i(glGetUniformLocation(m_compositeProgram, "u_population"), m_stats.totalPopulation);
+    glUniform1f(glGetUniformLocation(m_compositeProgram, "u_honey_reserves"), m_stats.honeyReserves);
+    glUniform1f(glGetUniformLocation(m_compositeProgram, "u_pollen_reserves"), m_stats.pollenReserves);
+    glUniform1f(glGetUniformLocation(m_compositeProgram, "u_avg_brood_temp"), m_stats.avgTemperature);
+    glUniform1i(glGetUniformLocation(m_compositeProgram, "u_brood_count"), m_stats.broodCount);
+
+    // Role counts for Mode 4 bars
+    float roleCounts[8] = {
+        (float)m_stats.foragerCount, (float)m_stats.nurseCount,
+        (float)m_stats.builderCount, (float)m_stats.guardCount,
+        (float)m_stats.heaterCount,  (float)m_stats.scoutCount,
+        0.0f, (float)m_stats.droneCount
+    };
+    glUniform1fv(glGetUniformLocation(m_compositeProgram, "u_role_counts"), 8, roleCounts);
 
     glDispatchCompute((w + 15) / 16, (h + 15) / 16, 1);
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
@@ -545,6 +930,9 @@ void BeeColony::dispatchCompute(int w, int h) {
         int toRun = std::min(batchSize, remaining);
 
         for (int t = 0; t < toRun; t++) {
+            // CPU per-tick logic (season, flowers, stats)
+            cpuTickLogic();
+
             // Dispatch hive update
             if (m_hiveUpdateProgram) {
                 glUseProgram(m_hiveUpdateProgram);
@@ -555,9 +943,8 @@ void BeeColony::dispatchCompute(int w, int h) {
                 glUniform1i(glGetUniformLocation(m_hiveUpdateProgram, "u_hive_size"), HIVE_SIZE);
                 glUniform1i(glGetUniformLocation(m_hiveUpdateProgram, "u_tick"), m_tick);
                 glUniform1f(glGetUniformLocation(m_hiveUpdateProgram, "u_target_temp"), m_targetTemp);
-                // Outside temperature: seasonal cycle
-                float outsideTemp = 20.0f + 10.0f * std::sin(2.0f * 3.14159265f * m_tick / 4000.0f);
-                glUniform1f(glGetUniformLocation(m_hiveUpdateProgram, "u_outside_temp"), outsideTemp);
+                glUniform1f(glGetUniformLocation(m_hiveUpdateProgram, "u_outside_temp"), m_outsideTemp);
+                glUniform1i(glGetUniformLocation(m_hiveUpdateProgram, "u_varroa_active"), m_varroaActive ? 1 : 0);
                 glDispatchCompute((HIVE_SIZE + 15) / 16, (HIVE_SIZE + 15) / 16, 1);
                 glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
                 hiveSwap();
@@ -566,26 +953,31 @@ void BeeColony::dispatchCompute(int w, int h) {
             // Dispatch bee behaviour
             if (m_beeBehaviourProgram && m_activeBees > 0) {
                 glUseProgram(m_beeBehaviourProgram);
-                // Bind hive for read (as texture)
                 glActiveTexture(GL_TEXTURE1);
                 glBindTexture(GL_TEXTURE_2D, hiveReadTex());
                 glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_hive"), 1);
-                // Bind hive for write (as image)
                 glBindImageTexture(0, hiveWriteTex(), 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F);
-                // Bee SSBO at binding 0
                 glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_beeSSBO);
-                // Flower UBO at binding 1
-                glBindBufferBase(GL_UNIFORM_BUFFER, 1, m_flowerUBO);
-                // Uniforms
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_flowerUBO);
                 glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_hive_size"), HIVE_SIZE);
                 glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_tick"), m_tick);
-                glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_active_bees"), m_activeBees);
+                glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_bee_count"), m_activeBees);
                 glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_forager_range"), m_foragerRange);
                 glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_guard_aggression"), m_guardAggression);
                 glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_target_temp"), m_targetTemp);
                 glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_flower_count"), (int)m_flowers.size());
-                // One thread per active bee (1D dispatch)
-                glDispatchCompute((m_activeBees + 63) / 64, 1, 1);
+                glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_is_raining"), m_isRaining ? 1 : 0);
+                glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_season"), m_season);
+                glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_drone_production"), m_droneProduction);
+                float totalPct = m_foragerPct + m_nursePct + m_builderPct +
+                                 m_guardPct + m_heaterPct + m_scoutPct;
+                if (totalPct < 0.001f) totalPct = 100.0f;
+                glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_forager_pct"), m_foragerPct / totalPct);
+                glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_nurse_pct"), m_nursePct / totalPct);
+                glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_builder_pct"), m_builderPct / totalPct);
+                glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_guard_pct"), m_guardPct / totalPct);
+                glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_heater_pct"), m_heaterPct / totalPct);
+                glDispatchCompute((m_activeBees + 255) / 256, 1, 1);
                 glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
             }
 
@@ -607,6 +999,9 @@ void BeeColony::dispatchCompute(int w, int h) {
     // Normal simulation: advance if playing
     if (m_playing) {
         for (int t = 0; t < m_ticksPerFrame; t++) {
+            // CPU per-tick logic
+            cpuTickLogic();
+
             // Dispatch hive update
             if (m_hiveUpdateProgram) {
                 glUseProgram(m_hiveUpdateProgram);
@@ -617,8 +1012,8 @@ void BeeColony::dispatchCompute(int w, int h) {
                 glUniform1i(glGetUniformLocation(m_hiveUpdateProgram, "u_hive_size"), HIVE_SIZE);
                 glUniform1i(glGetUniformLocation(m_hiveUpdateProgram, "u_tick"), m_tick);
                 glUniform1f(glGetUniformLocation(m_hiveUpdateProgram, "u_target_temp"), m_targetTemp);
-                float outsideTemp = 20.0f + 10.0f * std::sin(2.0f * 3.14159265f * m_tick / 4000.0f);
-                glUniform1f(glGetUniformLocation(m_hiveUpdateProgram, "u_outside_temp"), outsideTemp);
+                glUniform1f(glGetUniformLocation(m_hiveUpdateProgram, "u_outside_temp"), m_outsideTemp);
+                glUniform1i(glGetUniformLocation(m_hiveUpdateProgram, "u_varroa_active"), m_varroaActive ? 1 : 0);
                 glDispatchCompute((HIVE_SIZE + 15) / 16, (HIVE_SIZE + 15) / 16, 1);
                 glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
                 hiveSwap();
@@ -632,15 +1027,26 @@ void BeeColony::dispatchCompute(int w, int h) {
                 glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_hive"), 1);
                 glBindImageTexture(0, hiveWriteTex(), 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F);
                 glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_beeSSBO);
-                glBindBufferBase(GL_UNIFORM_BUFFER, 1, m_flowerUBO);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_flowerUBO);
                 glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_hive_size"), HIVE_SIZE);
                 glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_tick"), m_tick);
-                glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_active_bees"), m_activeBees);
+                glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_bee_count"), m_activeBees);
                 glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_forager_range"), m_foragerRange);
                 glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_guard_aggression"), m_guardAggression);
                 glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_target_temp"), m_targetTemp);
                 glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_flower_count"), (int)m_flowers.size());
-                glDispatchCompute((m_activeBees + 63) / 64, 1, 1);
+                glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_is_raining"), m_isRaining ? 1 : 0);
+                glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_season"), m_season);
+                glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_drone_production"), m_droneProduction);
+                float totalPct = m_foragerPct + m_nursePct + m_builderPct +
+                                 m_guardPct + m_heaterPct + m_scoutPct;
+                if (totalPct < 0.001f) totalPct = 100.0f;
+                glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_forager_pct"), m_foragerPct / totalPct);
+                glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_nurse_pct"), m_nursePct / totalPct);
+                glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_builder_pct"), m_builderPct / totalPct);
+                glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_guard_pct"), m_guardPct / totalPct);
+                glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_heater_pct"), m_heaterPct / totalPct);
+                glDispatchCompute((m_activeBees + 255) / 256, 1, 1);
                 glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
             }
 
@@ -656,6 +1062,9 @@ void BeeColony::dispatchCompute(int w, int h) {
 // ── Public tick for testing ─────────────────────────────────────
 
 void BeeColony::advanceTick() {
+    // CPU per-tick logic
+    cpuTickLogic();
+
     // Dispatch hive update
     if (m_hiveUpdateProgram) {
         glUseProgram(m_hiveUpdateProgram);
@@ -666,8 +1075,8 @@ void BeeColony::advanceTick() {
         glUniform1i(glGetUniformLocation(m_hiveUpdateProgram, "u_hive_size"), HIVE_SIZE);
         glUniform1i(glGetUniformLocation(m_hiveUpdateProgram, "u_tick"), m_tick);
         glUniform1f(glGetUniformLocation(m_hiveUpdateProgram, "u_target_temp"), m_targetTemp);
-        float outsideTemp = 20.0f + 10.0f * std::sin(2.0f * 3.14159265f * m_tick / 4000.0f);
-        glUniform1f(glGetUniformLocation(m_hiveUpdateProgram, "u_outside_temp"), outsideTemp);
+        glUniform1f(glGetUniformLocation(m_hiveUpdateProgram, "u_outside_temp"), m_outsideTemp);
+        glUniform1i(glGetUniformLocation(m_hiveUpdateProgram, "u_varroa_active"), m_varroaActive ? 1 : 0);
         glDispatchCompute((HIVE_SIZE + 15) / 16, (HIVE_SIZE + 15) / 16, 1);
         glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
         hiveSwap();
@@ -681,15 +1090,26 @@ void BeeColony::advanceTick() {
         glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_hive"), 1);
         glBindImageTexture(0, hiveWriteTex(), 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_beeSSBO);
-        glBindBufferBase(GL_UNIFORM_BUFFER, 1, m_flowerUBO);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_flowerUBO);
         glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_hive_size"), HIVE_SIZE);
         glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_tick"), m_tick);
-        glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_active_bees"), m_activeBees);
+        glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_bee_count"), m_activeBees);
         glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_forager_range"), m_foragerRange);
         glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_guard_aggression"), m_guardAggression);
         glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_target_temp"), m_targetTemp);
         glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_flower_count"), (int)m_flowers.size());
-        glDispatchCompute((m_activeBees + 63) / 64, 1, 1);
+        glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_is_raining"), m_isRaining ? 1 : 0);
+        glUniform1i(glGetUniformLocation(m_beeBehaviourProgram, "u_season"), m_season);
+        glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_drone_production"), m_droneProduction);
+        float totalPct = m_foragerPct + m_nursePct + m_builderPct +
+                         m_guardPct + m_heaterPct + m_scoutPct;
+        if (totalPct < 0.001f) totalPct = 100.0f;
+        glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_forager_pct"), m_foragerPct / totalPct);
+        glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_nurse_pct"), m_nursePct / totalPct);
+        glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_builder_pct"), m_builderPct / totalPct);
+        glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_guard_pct"), m_guardPct / totalPct);
+        glUniform1f(glGetUniformLocation(m_beeBehaviourProgram, "u_heater_pct"), m_heaterPct / totalPct);
+        glDispatchCompute((m_activeBees + 255) / 256, 1, 1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
     }
 
@@ -755,108 +1175,51 @@ void BeeColony::drawCustomUI() {
 
     // Role ratio sliders with auto-normalize
     if (ImGui::CollapsingHeader("Role Ratios", ImGuiTreeNodeFlags_DefaultOpen)) {
-        bool changed = false;
-        changed |= ImGui::SliderFloat("Forager %", &m_foragerPct, 0, 100, "%.0f");
-        changed |= ImGui::SliderFloat("Nurse %",   &m_nursePct,   0, 100, "%.0f");
-        changed |= ImGui::SliderFloat("Builder %", &m_builderPct, 0, 100, "%.0f");
-        changed |= ImGui::SliderFloat("Guard %",   &m_guardPct,   0, 100, "%.0f");
-        changed |= ImGui::SliderFloat("Heater %",  &m_heaterPct,  0, 100, "%.0f");
-        changed |= ImGui::SliderFloat("Scout %",   &m_scoutPct,   0, 100, "%.0f");
+        // Track which slider changed for proportional auto-normalize
+        static int lastChanged = -1;
+        float* pcts[] = { &m_foragerPct, &m_nursePct, &m_builderPct,
+                          &m_guardPct, &m_heaterPct, &m_scoutPct };
+        const char* labels[] = { "Forager %", "Nurse %", "Builder %",
+                                 "Guard %", "Heater %", "Scout %" };
 
-        // Auto-normalize to 100%
-        float total = m_foragerPct + m_nursePct + m_builderPct +
-                      m_guardPct + m_heaterPct + m_scoutPct;
-        if (total > 0.001f) {
-            ImGui::Text("Total: %.0f%%", total);
-            if (std::abs(total - 100.0f) > 0.1f) {
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Normalize")) {
-                    float scale = 100.0f / total;
-                    m_foragerPct *= scale;
-                    m_nursePct   *= scale;
-                    m_builderPct *= scale;
-                    m_guardPct   *= scale;
-                    m_heaterPct  *= scale;
-                    m_scoutPct   *= scale;
+        for (int i = 0; i < 6; i++) {
+            float oldVal = *pcts[i];
+            ImGui::SliderFloat(labels[i], pcts[i], 0, 100, "%.0f");
+            if (*pcts[i] != oldVal) {
+                lastChanged = i;
+                // Auto-normalize: scale others proportionally to maintain 100%
+                float newVal = *pcts[i];
+                float othersSum = 0.0f;
+                for (int j = 0; j < 6; j++) {
+                    if (j != i) othersSum += *pcts[j];
+                }
+                float remaining = 100.0f - newVal;
+                if (othersSum > 0.001f && remaining >= 0.0f) {
+                    float scale = remaining / othersSum;
+                    for (int j = 0; j < 6; j++) {
+                        if (j != i) *pcts[j] *= scale;
+                    }
                 }
             }
+        }
+
+        float total = m_foragerPct + m_nursePct + m_builderPct +
+                      m_guardPct + m_heaterPct + m_scoutPct;
+        ImGui::Text("Total: %.0f%%", total);
+
+        // Drone production toggle
+        bool droneOn = m_droneProduction > 0.5f;
+        if (ImGui::Checkbox("Drone Production", &droneOn)) {
+            m_droneProduction = droneOn ? 1.0f : 0.0f;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("When on, 10%% of new adults become drones instead of workers.");
         }
     }
 
     // Colony stats
     if (ImGui::CollapsingHeader("Colony Stats", ImGuiTreeNodeFlags_DefaultOpen)) {
-        // Read back bee SSBO to compute stats (every ~30 frames to avoid GPU stalls)
-        // Use a simple frame counter to throttle readback
-        static int statsFrame = 0;
-        statsFrame++;
-        if (statsFrame % 30 == 0 && m_beeSSBO && m_activeBees > 0) {
-            std::vector<float> beeData(m_activeBees * 12);
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_beeSSBO);
-            glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
-                               m_activeBees * 48, beeData.data());
-
-            // Reset stats
-            m_stats = {};
-            for (int i = 0; i < m_activeBees; i++) {
-                float* b = &beeData[i * 12];
-                float flags = b[11];
-                int flagsInt = (int)flags;
-                bool alive = (flagsInt & 4) != 0; // bit2 = alive
-                if (!alive) continue;
-
-                int role = (int)b[4];
-                m_stats.totalPopulation++;
-
-                switch (role) {
-                    case 0: m_stats.foragerCount++; break;
-                    case 1: m_stats.nurseCount++;   break;
-                    case 2: m_stats.builderCount++; break;
-                    case 3: m_stats.guardCount++;   break;
-                    case 4: m_stats.heaterCount++;  break;
-                    case 5: m_stats.scoutCount++;   break;
-                    case 7: m_stats.droneCount++;   break;
-                    default: break;
-                }
-            }
-
-            // Read back hive for honey/brood/temperature stats
-            std::vector<float> hiveData(HIVE_SIZE * HIVE_SIZE * 4);
-            glBindTexture(GL_TEXTURE_2D, hiveReadTex());
-            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, hiveData.data());
-
-            float honeySum = 0.0f;
-            float pollenSum = 0.0f;
-            float tempSum = 0.0f;
-            int broodCells = 0;
-            int combCells = 0;
-            int tempCells = 0;
-
-            for (int i = 0; i < HIVE_SIZE * HIVE_SIZE; i++) {
-                float type = hiveData[i * 4 + 0];
-                float fill = hiveData[i * 4 + 1];
-                float temp = hiveData[i * 4 + 2];
-
-                if (type > 0.05f) combCells++;  // any non-empty cell
-
-                if (std::abs(type - 0.2f) < 0.05f) {
-                    honeySum += fill;  // honey cell
-                }
-                if (std::abs(type - 0.4f) < 0.05f) {
-                    pollenSum += fill;  // pollen cell
-                }
-                if (type >= 0.55f && type <= 0.75f) {
-                    broodCells++;  // brood stages
-                    tempSum += temp;
-                    tempCells++;
-                }
-            }
-
-            m_stats.honeyReserves = honeySum;
-            m_stats.pollenReserves = pollenSum;
-            m_stats.broodCount = broodCells;
-            m_stats.combCells = combCells;
-            m_stats.avgTemperature = (tempCells > 0) ? tempSum / tempCells : 0.0f;
-        }
+        // Stats are updated by cpuTickLogic() periodically
 
         // Display stats
         ImGui::Text("Population: %d", m_stats.totalPopulation);
@@ -887,19 +1250,43 @@ void BeeColony::drawCustomUI() {
         ImGui::Text("Pollen reserves: %.1f", m_stats.pollenReserves);
         ImGui::Text("Brood cells: %d", m_stats.broodCount);
         ImGui::Text("Comb cells: %d", m_stats.combCells);
-        ImGui::Text("Brood avg temp: %.1f C", m_stats.avgTemperature);
+        ImGui::Text("Brood avg temp: %.1f C (target %.0f C)",
+                     m_stats.avgTemperature, m_targetTemp);
 
-        // Season indicator
+        // Season + weather
         ImGui::Separator();
-        float outsideTemp = 20.0f + 10.0f * std::sin(2.0f * 3.14159265f * m_tick / 4000.0f);
-        ImGui::Text("Season: %s (outside %.1f C)", SEASON_NAMES[m_season], outsideTemp);
+        ImGui::Text("Season: %s (outside %.1f C)", SEASON_NAMES[m_season], m_outsideTemp);
+        if (m_isRaining) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.3f, 0.5f, 1.0f, 1.0f), "[RAIN]");
+        }
+        if (m_season == 3) {
+            ImGui::TextColored(ImVec4(0.6f, 0.7f, 1.0f, 1.0f),
+                               "Winter: no foraging, colony survives on honey stores");
+        }
 
         // Flower info
         int knownFlowers = 0;
         for (const auto& f : m_flowers) {
             if (f.known) knownFlowers++;
         }
-        ImGui::Text("Flowers: %d known / %d total", knownFlowers, (int)m_flowers.size());
+        ImGui::Text("Flowers: %d known / %d total (seasonal: %.0f%%)",
+                     knownFlowers, (int)m_flowers.size(), m_seasonFactor * 100.0f);
+
+        // Active events
+        if (m_activeEvent != ColonyEvent::None) {
+            ImGui::Separator();
+            ImVec4 eventColor = {1.0f, 0.5f, 0.2f, 1.0f};
+            if (m_activeEvent == ColonyEvent::VarroaMite) eventColor = {1.0f, 0.2f, 0.2f, 1.0f};
+            if (m_activeEvent == ColonyEvent::Swarming) eventColor = {1.0f, 1.0f, 0.2f, 1.0f};
+            ImGui::TextColored(eventColor, "EVENT: %s (%d ticks left)",
+                               COLONY_EVENT_NAMES[(int)m_activeEvent], m_eventTicksLeft);
+        }
+        if (m_varroaActive) {
+            ImGui::TextColored(ImVec4(1, 0.2f, 0.2f, 1),
+                               "Varroa mite active! Larva mortality +50%% (%d ticks left)",
+                               m_varroaTicksLeft);
+        }
     }
 
     // Error display

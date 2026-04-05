@@ -74,6 +74,25 @@ struct ColonyStats {
     float queenLayingRate;   // eggs per 100 ticks
     float foragerReturnRate; // successful returns per 100 ticks
     int combCells;           // number of built comb cells
+    float honeyCapacity;     // max possible honey (honey cell count)
+};
+
+// ── Active Events ───────────────────────────────────────────
+
+enum class ColonyEvent : int {
+    None = 0,
+    WaspAttack,
+    BearAttack,
+    Swarming,
+    VarroaMite,
+    Robbing,
+    Rain,
+    COUNT
+};
+
+static const char* COLONY_EVENT_NAMES[] = {
+    "None", "Wasp Attack", "Bear Attack", "Swarming",
+    "Varroa Mite", "Robbing", "Rain"
 };
 
 // ── Bee Colony Simulator ─────────────────────────────────────
@@ -162,6 +181,21 @@ private:
     int  m_season  = 0;       // 0=spring, 1=summer, 2=autumn, 3=winter
     bool m_playing = false;
 
+    // ── Seasonal / Weather state ──
+    float m_outsideTemp     = 20.0f;   // current outside temperature
+    float m_seasonFactor    = 1.0f;    // flower nectar multiplier (0-1)
+    bool  m_isRaining       = false;   // rain prevents foraging
+    int   m_rainTicksLeft   = 0;       // countdown for current rain
+
+    // ── Predator / Event state ──
+    ColonyEvent m_activeEvent   = ColonyEvent::None;
+    int         m_eventTicksLeft = 0;   // countdown for active event
+    int         m_lastWaspTick   = 0;
+    int         m_lastBearTick   = 0;
+    int         m_lastVarroaTick = 0;
+    bool        m_varroaActive   = false;
+    int         m_varroaTicksLeft = 0;
+
     // ── Pre-seeding ──
     int  m_preseedTicks    = 2000;
     int  m_preseedProgress = 0;
@@ -186,6 +220,15 @@ private:
     void initHive();        // set up initial 50x50 comb block with honey/brood
     void spawnBees();       // create starting colony (500 bees + queen)
     void updateFlowers();   // generate/regenerate flower patches
+
+    // ── Per-tick CPU logic (Phases 2-4) ──
+    void updateSeason();        // seasonal weather, temperature, rain
+    void updateFlowerTick();    // per-tick flower regrowth + seasonal nectar
+    void uploadFlowerData();    // re-upload flower UBO to GPU
+    void updatePredators();     // wasp/bear attack logic
+    void updateEvents();        // swarming, varroa, robbing
+    void updateColonyStats();   // count bees, honey, brood, temperature
+    void cpuTickLogic();        // orchestrate all per-tick CPU updates
 
     // ── Shader management ──
     void compileHiveUpdate();

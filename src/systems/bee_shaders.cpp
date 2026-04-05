@@ -121,6 +121,7 @@ layout(rgba32f, binding = 0) uniform image2D u_hive_out;
 uniform sampler2D u_hive_prev;   // ping-pong input
 uniform int       u_tick;
 uniform float     u_outside_temp; // ambient outside temperature
+uniform int       u_varroa_active; // 1 if varroa mite is active
 
 // ── Read hive cell at integer coords ────────────────────────────
 vec4 beeReadCell(ivec2 px) {
@@ -179,11 +180,15 @@ void main() {
 
     // ── BROOD DEVELOPMENT ───────────────────────────────────────
     // Egg -> Larva -> Pupa advancement based on temperature and age
+    // Varroa mite increases larva mortality by 50%
 
-    // Egg stage (type ~0.6): needs temp > 30, duration 50 ticks
+    // Egg stage (type ~0.6): 50 ticks at >30C, else stalls (no age advance)
     if (beeCellMatch(cellType, CELL_BROOD_EGG)) {
-        age += 1.0;
-        if (temp > 30.0 && age >= 50.0) {
+        if (temp > 30.0) {
+            age += 1.0;  // only advance if warm enough
+        }
+        // Stall: age does not advance if too cold
+        if (age >= 50.0) {
             cellType = CELL_BROOD_LARVA;
             fillDev = 0.0;   // reset development for larva stage
             age = 0.0;
@@ -197,20 +202,35 @@ void main() {
         if (temp > 28.0) {
             fillDev += 0.001;
         }
-        if (age >= 100.0 && fillDev >= 0.5) {
+
+        // Varroa mite: 50% chance of larva death per tick (checked sparsely)
+        if (u_varroa_active > 0 && age > 10.0) {
+            float deathChance = beeHash(vec2(float(px.x) + float(u_tick) * 0.1,
+                                             float(px.y) + float(u_tick) * 0.07));
+            if (deathChance > 0.998) {
+                // Larva dies — revert to empty comb
+                cellType = CELL_WAX_COMB;
+                fillDev = 0.0;
+                age = 0.0;
+            }
+        }
+
+        if (beeCellMatch(cellType, CELL_BROOD_LARVA) && age >= 100.0 && fillDev >= 0.5) {
             cellType = CELL_BROOD_PUPA;
             fillDev = 0.0;
             age = 0.0;
         }
     }
-    // Pupa stage (type ~0.7): needs temp > 32, duration 150 ticks
+    // Pupa stage (type ~0.7): 150 ticks at >32C, sealed under wax cap
     else if (beeCellMatch(cellType, CELL_BROOD_PUPA)) {
         age += 1.0;
         if (temp > 32.0) {
             fillDev += 1.0 / 150.0; // advance toward 1.0 over 150 ticks
         }
+        // Pupa does NOT advance if temperature is below 32C (stalls)
         if (fillDev >= 1.0) {
             // Bee emerges! Convert cell back to empty comb
+            // (new bee will be spawned by the bee behaviour shader via slot recycling)
             cellType = CELL_WAX_COMB;
             fillDev = 0.0;
             age = 0.0;
@@ -312,6 +332,18 @@ uniform int   u_tick;
 uniform int   u_bee_count;
 uniform float u_target_temp;
 uniform int   u_flower_count;
+uniform float u_forager_range;
+uniform float u_guard_aggression;
+
+// Phase 2-3 uniforms
+uniform int   u_is_raining;       // 1 if raining (prevents foraging)
+uniform int   u_season;           // 0=spring, 1=summer, 2=autumn, 3=winter
+uniform float u_drone_production; // 0=off, 1=on
+uniform float u_forager_pct;      // normalized role percentages (0-1)
+uniform float u_nurse_pct;
+uniform float u_builder_pct;
+uniform float u_guard_pct;
+uniform float u_heater_pct;
 
 )" R"(
 
@@ -561,7 +593,14 @@ BeeDat beeForagerUpdate(BeeDat b, int idx) {
     b.energy -= 0.001; // highest energy cost while active
 
     if (b.state == STATE_IDLE) {
-        // Pick known flower patch or random direction
+        // Rain or winter: stay in hive, wander idle
+        if (u_is_raining > 0 || u_season == 3) {
+            vec2 center = beeHiveCenter();
+            b.vel += beeSteer(b.pos, center + beeWander(idx, u_tick) * 10.0, b.vel, 0.3);
+            b.energy -= 0.0002; // lower idle cost
+            return b;
+        }
+        // Pick known flower patch (prefer known) or random direction
         int fi = beeFindKnownFlower(idx);
         if (fi >= 0) {
             FlowerPatch fp = beeLoadFlower(fi);
@@ -571,7 +610,7 @@ BeeDat beeForagerUpdate(BeeDat b, int idx) {
         } else {
             // Random direction outside hive
             float a = beeHash(vec2(float(idx), float(u_tick))) * 6.2832;
-            float dist = 100.0 + beeHash(vec2(float(idx) * 3.1, float(u_tick))) * 200.0;
+            float dist = 100.0 + beeHash(vec2(float(idx) * 3.1, float(u_tick))) * u_forager_range;
             vec2 entrance = beeHiveEntrance();
             b.target_x = entrance.x + cos(a) * dist;
             b.target_y = entrance.y + sin(a) * dist;
@@ -861,6 +900,13 @@ BeeDat beeScoutUpdate(BeeDat b, int idx) {
     b.energy -= 0.0015; // long flights, highest cost
 
     if (b.state == STATE_IDLE) {
+        // Rain or winter: stay in hive
+        if (u_is_raining > 0 || u_season == 3) {
+            vec2 center = beeHiveCenter();
+            b.vel += beeSteer(b.pos, center + beeWander(idx, u_tick) * 10.0, b.vel, 0.3);
+            b.energy -= 0.0003;
+            return b;
+        }
         // Leave hive, pick random direction
         vec2 entrance = beeHiveEntrance();
         float a = beeHash(vec2(float(idx) * 2.3, float(u_tick) * 0.07)) * 6.2832;
@@ -1022,14 +1068,92 @@ BeeDat beeDroneUpdate(BeeDat b, int idx) {
 // MAIN — one thread per bee
 // ═════════════════════════════════════════════════════════════════
 
+// ── Determine role for a newly spawned bee based on player ratios ──
+float beeAssignRole(int idx) {
+    float r = beeHash(vec2(float(idx) * 1.73, float(u_tick) * 0.31));
+
+    // Drone production: 10% chance if enabled, spring/summer only
+    if (u_drone_production > 0.5 && (u_season == 0 || u_season == 1)) {
+        if (r < 0.1) return BEE_ROLE_DRONE;
+        r = (r - 0.1) / 0.9; // re-normalize
+    }
+
+    // Cumulative role percentages
+    float cum = u_forager_pct;
+    if (r < cum) return BEE_ROLE_FORAGER;
+    cum += u_nurse_pct;
+    if (r < cum) return BEE_ROLE_NURSE;
+    cum += u_builder_pct;
+    if (r < cum) return BEE_ROLE_BUILDER;
+    cum += u_guard_pct;
+    if (r < cum) return BEE_ROLE_GUARD;
+    cum += u_heater_pct;
+    if (r < cum) return BEE_ROLE_HEATER;
+    return BEE_ROLE_SCOUT;  // remainder
+}
+
 void main() {
     int idx = int(gl_GlobalInvocationID.x);
     if (idx >= u_bee_count) return;
 
     BeeDat b = beeLoad(idx);
 
-    // Skip dead bees
-    if (!beeTestFlag(b.flags, FLAG_ALIVE)) return;
+    // ── Dead bee slot recycling: spawn new bee from emerged brood ──
+    if (!beeTestFlag(b.flags, FLAG_ALIVE)) {
+        // Only attempt spawn every few ticks to avoid all dead bees scanning at once
+        if (mod(float(u_tick + idx), 7.0) > 1.0) return;
+
+        // Search nearby for a recently-emerged brood cell (wax_comb with age=0)
+        // This pairs with the hive update setting age=0 when pupa emerges
+        vec2 center = beeHiveCenter();
+        vec2 searchPos = center + beeWander(idx, u_tick) * 20.0;
+        ivec2 ic = ivec2(floor(searchPos));
+        for (int dy = -6; dy <= 6; dy++) {
+            for (int dx = -6; dx <= 6; dx++) {
+                ivec2 cp = ic + ivec2(dx, dy);
+                if (cp.x < 0 || cp.x >= int(HIVE_RES) ||
+                    cp.y < 0 || cp.y >= int(HIVE_RES)) continue;
+                vec4 c = beeReadHive(vec2(cp));
+                // Look for empty comb that was recently a pupa (age very low, hive update just cleared it)
+                // We detect this by: wax_comb cell with age < 2.0 near brood area
+                if (beeCellMatch(c.r, CELL_WAX_COMB) && c.a < 2.0 && c.g < 0.01) {
+                    // Check if surrounded by brood (confirming it was a pupa)
+                    bool nearBrood = false;
+                    for (int ny = -1; ny <= 1; ny++) {
+                        for (int nx = -1; nx <= 1; nx++) {
+                            ivec2 np = cp + ivec2(nx, ny);
+                            if (np.x < 0 || np.x >= int(HIVE_RES) ||
+                                np.y < 0 || np.y >= int(HIVE_RES)) continue;
+                            vec4 nc = beeReadHive(vec2(np));
+                            if (beeCellMatch(nc.r, CELL_BROOD_EGG) ||
+                                beeCellMatch(nc.r, CELL_BROOD_LARVA) ||
+                                beeCellMatch(nc.r, CELL_BROOD_PUPA)) {
+                                nearBrood = true;
+                            }
+                        }
+                    }
+                    if (nearBrood) {
+                        // Spawn new bee in this slot
+                        b.pos = vec2(cp) + 0.5;
+                        b.vel = vec2(0.0);
+                        b.role = beeAssignRole(idx);
+                        b.state = STATE_IDLE;
+                        b.energy = 1.0;
+                        b.carried = 0.0;
+                        b.target_x = 0.0;
+                        b.target_y = 0.0;
+                        b.age = 0.0;
+                        b.flags = FLAG_ALIVE;
+                        // Mark the cell with age > 2 so other dead bees don't also spawn here
+                        beeWriteHive(cp, vec4(c.r, c.g, c.b, 10.0));
+                        beeStore(idx, b);
+                        return;
+                    }
+                }
+            }
+        }
+        return; // still dead, no spawn opportunity
+    }
 
     // ── Age ─────────────────────────────────────────────────────
     b.age += 1.0;
@@ -1099,6 +1223,7 @@ uniform int       u_display_mode;  // 0=overview, 1=forager, 2=temperature, 3=re
 uniform ivec2     u_resolution;
 uniform int       u_bee_count;
 uniform int       u_tick;
+uniform float     u_target_temp;
 
 // ── Bee SSBO for dot rendering ──────────────────────────────────
 struct BeeDat {
@@ -1124,6 +1249,20 @@ layout(std430, binding = 1) buffer FlowerBuffer {
 };
 
 uniform int u_flower_count;
+
+// Phase 3-4 uniforms
+uniform int   u_season;
+uniform float u_outside_temp;
+uniform int   u_is_raining;
+uniform int   u_active_event;   // ColonyEvent enum value
+
+// Colony stats uniforms for Mode 4
+uniform int   u_population;
+uniform float u_honey_reserves;
+uniform float u_pollen_reserves;
+uniform float u_avg_brood_temp;
+uniform int   u_brood_count;
+uniform float u_role_counts[8]; // forager, nurse, builder, guard, heater, scout, queen, drone
 
 )" R"(
 
@@ -1418,45 +1557,173 @@ vec3 beeRenderResourceMap(ivec2 px, vec2 uv) {
 )" R"(
 
 // ═════════════════════════════════════════════════════════════════
-// MODE 4: COLONY STATS PLACEHOLDER
+// MODE 4: COLONY STATS VISUALIZATION
 // ═════════════════════════════════════════════════════════════════
 
-vec3 beeRenderStatsPlaceholder(ivec2 px, vec2 uv) {
-    // Simple grid pattern as placeholder — real stats rendered via ImPlot on CPU
-    vec3 col = vec3(0.08, 0.08, 0.1);
+// Helper: draw a filled rectangle
+bool beeInRect(vec2 uv, vec2 tl, vec2 br) {
+    return uv.x >= tl.x && uv.x <= br.x && uv.y >= tl.y && uv.y <= br.y;
+}
 
-    // Draw a faint grid
-    vec2 grid = fract(uv * 10.0);
-    if (grid.x < 0.02 || grid.y < 0.02) {
-        col = vec3(0.15, 0.15, 0.2);
+vec3 beeRenderColonyStats(ivec2 px, vec2 uv) {
+    vec3 col = vec3(0.06, 0.06, 0.08);
+
+    // ── Section 1: Role distribution bars (top 40%) ──
+    // Horizontal bars showing % of population per role
+    float pop = max(float(u_population), 1.0);
+    float topY = 0.02;
+    float barHeight = 0.04;
+    float barGap = 0.005;
+    float labelX = 0.02;
+    float barStartX = 0.12;
+    float barMaxW = 0.85;
+
+    // 7 roles: forager(0), nurse(1), builder(2), guard(3), heater(4), scout(5), drone(7=index 7)
+    int roleIndices[7];
+    roleIndices[0] = 0; roleIndices[1] = 1; roleIndices[2] = 2;
+    roleIndices[3] = 3; roleIndices[4] = 4; roleIndices[5] = 5;
+    roleIndices[6] = 7;
+
+    for (int i = 0; i < 7; i++) {
+        float yTop = topY + float(i) * (barHeight + barGap);
+        float yBot = yTop + barHeight;
+        float pct = u_role_counts[roleIndices[i]] / pop;
+        float barW = barStartX + pct * barMaxW;
+
+        if (uv.y >= yTop && uv.y <= yBot) {
+            // Background bar (dark)
+            if (uv.x >= barStartX && uv.x <= barStartX + barMaxW) {
+                col = vec3(0.12, 0.12, 0.15);
+            }
+            // Filled bar
+            if (uv.x >= barStartX && uv.x <= barW) {
+                int ri = roleIndices[i];
+                col = beeRoleColor(float(ri)) * 0.85;
+                // Brighter edge
+                float edge = smoothstep(0.0, 0.003, uv.y - yTop) *
+                             smoothstep(0.0, 0.003, yBot - uv.y);
+                col *= (0.7 + 0.3 * edge);
+            }
+            // Label area
+            if (uv.x >= labelX && uv.x < barStartX - 0.01) {
+                col = vec3(0.15, 0.15, 0.18);
+            }
+        }
     }
 
-    // "Stats" text indicator: draw a simple bar chart silhouette
-    // Count bees per role (approximate from first 1000)
-    float counts[9];
-    for (int r = 0; r < 9; r++) counts[r] = 0.0;
+    // ── Section 2: Resource meters (middle) ──
+    float meterY = 0.36;
+    float meterH = 0.06;
+    float meterGap = 0.02;
 
-    int sampleMax = min(u_bee_count, 1000);
-    for (int i = 0; i < sampleMax; i++) {
-        BeeDat b = beeLoadComposite(i);
-        if (!beeTestFlag(b.flags, FLAG_ALIVE)) continue;
-        int r = int(b.role + 0.5);
-        if (r >= 0 && r < 9) counts[r] += 1.0;
+    // Honey meter (gold)
+    float honeyPct = clamp(u_honey_reserves / max(pop * 0.5, 10.0), 0.0, 1.0);
+    if (beeInRect(uv, vec2(0.05, meterY), vec2(0.95, meterY + meterH))) {
+        col = vec3(0.12, 0.10, 0.05); // bg
+        if (uv.x < 0.05 + honeyPct * 0.90) {
+            float t = (uv.x - 0.05) / 0.90;
+            col = mix(vec3(0.7, 0.5, 0.1), vec3(0.95, 0.8, 0.2), t) * 0.9;
+        }
     }
 
-    // Normalize
-    float maxCount = 1.0;
-    for (int r = 0; r < 9; r++) maxCount = max(maxCount, counts[r]);
+    // Pollen meter (orange)
+    float pollenPct = clamp(u_pollen_reserves / max(pop * 0.3, 5.0), 0.0, 1.0);
+    float pollenY = meterY + meterH + meterGap;
+    if (beeInRect(uv, vec2(0.05, pollenY), vec2(0.95, pollenY + meterH))) {
+        col = vec3(0.10, 0.08, 0.04);
+        if (uv.x < 0.05 + pollenPct * 0.90) {
+            col = vec3(0.9, 0.55, 0.1) * 0.85;
+        }
+    }
 
-    // Draw bars
-    float barX = uv.x * 9.0;
-    int barIdx = int(floor(barX));
-    float barFrac = fract(barX);
-    if (barIdx >= 0 && barIdx < 9 && barFrac > 0.1 && barFrac < 0.9) {
-        float barH = counts[barIdx] / maxCount;
-        float y = 1.0 - uv.y;
-        if (y < barH * 0.8 + 0.1 && y > 0.1) {
-            col = beeRoleColor(float(barIdx)) * 0.8;
+    // ── Section 3: Temperature gauge (brood temp vs target) ──
+    float tempY = pollenY + meterH + meterGap * 2.0;
+    float tempH = 0.06;
+    if (beeInRect(uv, vec2(0.05, tempY), vec2(0.95, tempY + tempH))) {
+        // Temperature bar: blue (cold) -> green (ok) -> yellow (target) -> red (hot)
+        float t = (uv.x - 0.05) / 0.90;
+        float tempRange = 20.0 + t * 25.0; // 20-45 C range
+        col = beeTempHeatmap(tempRange) * 0.4;
+
+        // Current average brood temperature marker
+        float avgT = clamp((u_avg_brood_temp - 20.0) / 25.0, 0.0, 1.0);
+        float markerX = 0.05 + avgT * 0.90;
+        if (abs(uv.x - markerX) < 0.005) {
+            col = vec3(1.0); // white marker for current temp
+        }
+
+        // Target temperature marker
+        float targetT = clamp((u_target_temp - 20.0) / 25.0, 0.0, 1.0);
+        float targetX = 0.05 + targetT * 0.90;
+        if (abs(uv.x - targetX) < 0.003) {
+            col = vec3(0.0, 1.0, 0.0); // green marker for target
+        }
+    }
+
+    // ── Section 4: Season indicator ──
+    float seasonY = tempY + tempH + meterGap * 2.0;
+    float seasonH = 0.05;
+    if (beeInRect(uv, vec2(0.05, seasonY), vec2(0.95, seasonY + seasonH))) {
+        // 4 colored blocks for seasons, highlight current
+        float sx = (uv.x - 0.05) / 0.90;
+        int seasonBlock = int(floor(sx * 4.0));
+        seasonBlock = clamp(seasonBlock, 0, 3);
+
+        // Season colors: spring=green, summer=yellow, autumn=orange, winter=blue
+        vec3 seasonColors[4];
+        seasonColors[0] = vec3(0.3, 0.8, 0.3);  // spring
+        seasonColors[1] = vec3(0.9, 0.9, 0.2);  // summer
+        seasonColors[2] = vec3(0.9, 0.5, 0.15); // autumn
+        seasonColors[3] = vec3(0.3, 0.4, 0.9);  // winter
+
+        col = seasonColors[seasonBlock] * 0.3;
+        if (seasonBlock == u_season) {
+            col = seasonColors[seasonBlock] * 0.9; // bright for current
+        }
+
+        // Rain indicator: blue tint
+        if (u_is_raining > 0 && seasonBlock == u_season) {
+            col = mix(col, vec3(0.2, 0.3, 0.8), 0.4);
+        }
+    }
+
+    // ── Section 5: Event warnings ──
+    float eventY = seasonY + seasonH + meterGap * 2.0;
+    float eventH = 0.05;
+    if (u_active_event > 0) {
+        if (beeInRect(uv, vec2(0.05, eventY), vec2(0.95, eventY + eventH))) {
+            // Pulsing warning color
+            float pulse = 0.6 + 0.4 * sin(float(u_tick) * 0.2);
+            vec3 eventCol = vec3(1.0, 0.4, 0.1); // orange default
+            if (u_active_event == 4) eventCol = vec3(1.0, 0.15, 0.15); // varroa = red
+            if (u_active_event == 3) eventCol = vec3(1.0, 1.0, 0.2);   // swarming = yellow
+            if (u_active_event == 5) eventCol = vec3(0.8, 0.3, 0.1);   // robbing = dark orange
+            col = eventCol * pulse * 0.8;
+        }
+    }
+
+    // ── Section 6: Brood and population numbers (bottom area) ──
+    float infoY = eventY + eventH + meterGap * 2.0;
+    float infoH = 0.12;
+    if (beeInRect(uv, vec2(0.05, infoY), vec2(0.95, infoY + infoH))) {
+        // Population dot visualization: one dot per ~50 bees
+        float dotArea = (uv.x - 0.05) * (infoY + infoH - uv.y);
+        int dotIdx = int(dotArea * 2000.0);
+        float dotCount = float(u_population) / 50.0;
+        if (float(dotIdx) < dotCount) {
+            float h = beeHash(vec2(float(dotIdx) * 1.3, 7.7));
+            col = beeRoleColor(floor(h * 6.0)) * 0.6;
+        } else {
+            col = vec3(0.08, 0.08, 0.10);
+        }
+
+        // Brood count: small white dots in right portion
+        if (uv.x > 0.7) {
+            float broodArea = (uv.x - 0.7) * (infoY + infoH - uv.y);
+            int broodDot = int(broodArea * 5000.0);
+            if (float(broodDot) < float(u_brood_count) / 10.0) {
+                col = vec3(0.9, 0.85, 0.7) * 0.7;
+            }
         }
     }
 
@@ -1486,7 +1753,7 @@ void main() {
     } else if (u_display_mode == 3) {
         col = beeRenderResourceMap(px, uv);
     } else {
-        col = beeRenderStatsPlaceholder(px, uv);
+        col = beeRenderColonyStats(px, uv);
     }
 
     imageStore(outTex, px, vec4(col, 1.0));
