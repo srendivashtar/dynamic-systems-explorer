@@ -8,7 +8,7 @@
 #include <string>
 #include <array>
 
-static constexpr int MAX_PENDULUM_SEGMENTS = 8;
+static constexpr int MAX_PENDULUM_SEGMENTS = 10;
 
 struct PhaseVarState {
     std::string id;
@@ -89,6 +89,8 @@ private:
     std::string m_lastError;
 
     GLuint m_computeProgram = 0;
+    GLuint m_precompiledPrograms[MAX_PENDULUM_SEGMENTS + 1] = {}; // index by N (1-10)
+    bool m_precompiled = false;
     GLuint m_texture = 0;
     int m_texW = 0, m_texH = 0;
 
