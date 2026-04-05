@@ -4,6 +4,7 @@
 #include "systems/pendulum_phase_space.h"
 #include "systems/island_simulator.h"
 #include "systems/medieval_economy.h"
+#include "systems/bee_colony.h"
 #include "systems/fractal_formula.h"
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -19,6 +20,7 @@ void App::init() {
     m_systems.push_back(std::make_unique<PendulumPhaseSpace>());
     m_systems.push_back(std::make_unique<IslandSimulator>());
     m_systems.push_back(std::make_unique<MedievalEconomy>());
+    m_systems.push_back(std::make_unique<BeeColony>());
     m_systems.push_back(std::make_unique<ComplexFractal>());
     m_currentSystem = 3; // start on medieval economy
 }
@@ -152,6 +154,12 @@ void App::drawSystemPanel() {
     if (medieval) {
         ImGui::Separator();
         medieval->drawCustomUI();
+    }
+
+    auto* beeColony = dynamic_cast<BeeColony*>(m_systems[m_currentSystem].get());
+    if (beeColony) {
+        ImGui::Separator();
+        beeColony->drawCustomUI();
     }
 
     // Auto-generated parameter sliders
