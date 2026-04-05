@@ -8,18 +8,31 @@
 #include <string>
 #include <array>
 
+static constexpr int MAX_PENDULUM_SEGMENTS = 8;
+
 struct PhaseVarState {
     std::string id;
     std::string label;
     double value, min, max;
+    std::string tooltip;
 };
 
 struct LiveSim {
-    double theta1, theta2, omega1, omega2;
-    double L1, L2, m1, m2, g;
+    int N = 2;                              // number of segments
+    double theta[MAX_PENDULUM_SEGMENTS];
+    double omega[MAX_PENDULUM_SEGMENTS];
+    double L[MAX_PENDULUM_SEGMENTS];
+    double m[MAX_PENDULUM_SEGMENTS];
+    double g = 9.81;
     std::vector<glm::dvec2> tipTrace;
     std::vector<glm::dvec2> phaseTrace;
     ImU32 color;
+
+    // Legacy accessors for backwards compatibility
+    double& L1() { return L[0]; }
+    double& L2() { return L[1]; }
+    double& m1() { return m[0]; }
+    double& m2() { return m[1]; }
 };
 
 class PendulumPhaseSpace : public DynamicSystem {
@@ -64,7 +77,8 @@ private:
     std::vector<PhaseVarState> m_allVars;
     std::vector<ParamDescriptor> m_sliderParams;
 
-    int m_axisX = 0, m_axisY = 1; // theta1, theta2
+    int m_numPendulums = 2;                 // N: number of segments (1-8)
+    int m_axisX = 0, m_axisY = 1;          // theta[0], theta[1]
     double m_centerX = 0.0, m_centerY = 0.0;
     double m_zoom = 1.0;
     int m_maxSteps = 1000;
@@ -106,7 +120,7 @@ private:
     double cursorToAxisX(double normX) const;
     double cursorToAxisY(double normY) const;
 
-    // RK4 step for live sim (CPU)
+    // General N-pendulum RK4 step for live sim (CPU)
     static void rk4Step(LiveSim& sim, double dt);
     static glm::dvec2 tipPosition(const LiveSim& sim);
 };

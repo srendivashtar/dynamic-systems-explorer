@@ -15,19 +15,52 @@ static constexpr int NUM_MEASURES = 5;
 
 // == Variables ==============================================================
 
-static std::vector<PhaseVarState> makeVars() {
+// Build the variable list dynamically based on number of pendulums N.
+// Layout: theta[0..N-1], omega[0..N-1], L[0..N-1], m[0..N-1], gravity
+// Total: 4*N + 1 variables.
+static std::vector<PhaseVarState> makeVars(int N) {
     const double PI = 3.14159265358979323846;
-    return {
-        {"theta1", "theta1", 2.0,    -PI, PI, "Initial angle of the upper arm (radians). 0=down, pi=up. Used as X axis by default."},
-        {"theta2", "theta2", 2.5,    -PI, PI, "Initial angle of the lower arm (radians). Used as Y axis by default."},
-        {"omega1", "omega1", 0.0,    -10.0, 10.0, "Initial angular velocity of the upper arm (rad/s). Non-zero values add kinetic energy."},
-        {"omega2", "omega2", 0.0,    -10.0, 10.0, "Initial angular velocity of the lower arm (rad/s). Try varying this as an axis."},
-        {"L1",     "L1",     1.0,    0.1, 3.0, "Length of the upper arm. Affects swing period and coupling strength."},
-        {"L2",     "L2",     1.0,    0.1, 3.0, "Length of the lower arm. Asymmetric lengths change the chaos boundary."},
-        {"m1",     "m1",     1.0,    0.1, 10.0, "Mass of the upper bob. Heavier upper mass reduces energy transfer to the lower arm."},
-        {"m2",     "m2",     1.0,    0.1, 10.0, "Mass of the lower bob. Heavier lower mass increases sensitivity to initial conditions."},
-        {"gravity", "g",     9.81,   0.1, 20.0, "Gravitational acceleration. Lower values make the system swing more slowly."},
-    };
+    std::vector<PhaseVarState> vars;
+
+    // theta[0..N-1]
+    for (int i = 0; i < N; i++) {
+        std::string idx = std::to_string(i);
+        std::string id = "theta" + idx;
+        std::string label = "theta" + idx;
+        double def = (i == 0) ? 2.0 : 2.5; // match original defaults for i=0,1
+        if (i >= 2) def = 1.5;
+        vars.push_back({id, label, def, -PI, PI,
+            "Initial angle of segment " + idx + " (radians). 0=down, pi=up."});
+    }
+    // omega[0..N-1]
+    for (int i = 0; i < N; i++) {
+        std::string idx = std::to_string(i);
+        std::string id = "omega" + idx;
+        std::string label = "omega" + idx;
+        vars.push_back({id, label, 0.0, -10.0, 10.0,
+            "Initial angular velocity of segment " + idx + " (rad/s)."});
+    }
+    // L[0..N-1]
+    for (int i = 0; i < N; i++) {
+        std::string idx = std::to_string(i);
+        std::string id = "L" + idx;
+        std::string label = "L" + idx;
+        vars.push_back({id, label, 1.0, 0.1, 3.0,
+            "Length of segment " + idx + "."});
+    }
+    // m[0..N-1]
+    for (int i = 0; i < N; i++) {
+        std::string idx = std::to_string(i);
+        std::string id = "m" + idx;
+        std::string label = "m" + idx;
+        vars.push_back({id, label, 1.0, 0.1, 10.0,
+            "Mass of bob " + idx + "."});
+    }
+    // gravity
+    vars.push_back({"gravity", "g", 9.81, 0.1, 20.0,
+        "Gravitational acceleration. Lower values make the system swing more slowly."});
+
+    return vars;
 }
 
 // == Constructor / Destructor ===============================================
@@ -45,7 +78,13 @@ PendulumPhaseSpace::~PendulumPhaseSpace() {
 }
 
 void PendulumPhaseSpace::rebuildVars() {
-    m_allVars = makeVars();
+    m_allVars = makeVars(m_numPendulums);
+    // Ensure axis indices are valid
+    if (m_axisX >= (int)m_allVars.size()) m_axisX = 0;
+    if (m_axisY >= (int)m_allVars.size()) m_axisY = std::min(1, (int)m_allVars.size() - 1);
+    if (m_axisX == m_axisY && (int)m_allVars.size() > 1) {
+        m_axisY = (m_axisX == 0) ? 1 : 0;
+    }
 }
 
 void PendulumPhaseSpace::rebuildSliders() {
@@ -102,8 +141,9 @@ void PendulumPhaseSpace::setParam(const std::string& name, double value) {
 }
 
 void PendulumPhaseSpace::reset() {
-    m_allVars = makeVars();
+    m_numPendulums = 2;
     m_axisX = 0; m_axisY = 1;
+    rebuildVars();
     m_centerX = 0.0; m_centerY = 0.0;
     m_zoom = 1.0;
     m_maxSteps = 1000;
@@ -190,21 +230,37 @@ void PendulumPhaseSpace::onKeyPress(int key) {
             m_liveSims.erase(m_liveSims.begin());
         }
         LiveSim sim;
-        // Start from current variable values
-        sim.theta1 = m_allVars[0].value;
-        sim.theta2 = m_allVars[1].value;
-        sim.omega1 = m_allVars[2].value;
-        sim.omega2 = m_allVars[3].value;
-        sim.L1 = m_allVars[4].value;
-        sim.L2 = m_allVars[5].value;
-        sim.m1 = m_allVars[6].value;
-        sim.m2 = m_allVars[7].value;
-        sim.g  = m_allVars[8].value;
+        sim.N = m_numPendulums;
+
+        // Zero-init arrays
+        for (int i = 0; i < MAX_PENDULUM_SEGMENTS; i++) {
+            sim.theta[i] = 0.0;
+            sim.omega[i] = 0.0;
+            sim.L[i] = 1.0;
+            sim.m[i] = 1.0;
+        }
+
+        // Fill from current variable values
+        // Variable layout: theta[0..N-1], omega[0..N-1], L[0..N-1], m[0..N-1], gravity
+        int N = m_numPendulums;
+        for (int i = 0; i < N; i++) sim.theta[i] = m_allVars[i].value;
+        for (int i = 0; i < N; i++) sim.omega[i] = m_allVars[N + i].value;
+        for (int i = 0; i < N; i++) sim.L[i]     = m_allVars[2*N + i].value;
+        for (int i = 0; i < N; i++) sim.m[i]     = m_allVars[3*N + i].value;
+        sim.g = m_allVars[4*N].value;
+
         // Override axis variables with cursor position
         double axisValX = cursorToAxisX(m_cursorNormX);
         double axisValY = cursorToAxisY(m_cursorNormY);
-        double* vars[] = {&sim.theta1, &sim.theta2, &sim.omega1, &sim.omega2,
-                          &sim.L1, &sim.L2, &sim.m1, &sim.m2, &sim.g};
+
+        // Build pointer array to all sim variables in the same order as m_allVars
+        std::vector<double*> vars;
+        for (int i = 0; i < N; i++) vars.push_back(&sim.theta[i]);
+        for (int i = 0; i < N; i++) vars.push_back(&sim.omega[i]);
+        for (int i = 0; i < N; i++) vars.push_back(&sim.L[i]);
+        for (int i = 0; i < N; i++) vars.push_back(&sim.m[i]);
+        vars.push_back(&sim.g);
+
         *vars[m_axisX] = axisValX;
         *vars[m_axisY] = axisValY;
         sim.color = SIM_COLORS[m_liveSims.size() % MAX_LIVE_SIMS];
@@ -214,37 +270,134 @@ void PendulumPhaseSpace::onKeyPress(int key) {
     }
 }
 
-// == Live simulation (CPU RK4) ==============================================
+// == Live simulation (CPU RK4) — General N-pendulum ==========================
+
+// Compute angular accelerations for the general N-pendulum using the
+// mass matrix formulation:
+//   M[i][j] = sum(k=max(i,j)..N-1) m[k] * L[i] * L[j] * cos(theta[i] - theta[j])
+//   F[i] = -sum(j=0..N-1) sum(k=max(i,j)..N-1) m[k] * L[i] * L[j] * omega[j]^2 * sin(theta[i] - theta[j])
+//           - sum(k=i..N-1) m[k] * g * L[i] * sin(theta[i])
+// Then solve M * alpha = F via Gaussian elimination.
+static void computeAccelerations(int N, const double* theta, const double* omega,
+                                  const double* Len, const double* mass, double g,
+                                  double* alpha) {
+    // Build mass matrix M and force vector F
+    double M[MAX_PENDULUM_SEGMENTS][MAX_PENDULUM_SEGMENTS];
+    double F[MAX_PENDULUM_SEGMENTS];
+
+    for (int i = 0; i < N; i++) {
+        F[i] = 0.0;
+        for (int j = 0; j < N; j++) {
+            double mSum = 0.0;
+            int kStart = (i > j) ? i : j;
+            for (int k = kStart; k < N; k++) mSum += mass[k];
+            M[i][j] = mSum * Len[i] * Len[j] * cos(theta[i] - theta[j]);
+            // Coriolis/centripetal force term
+            F[i] -= mSum * Len[i] * Len[j] * omega[j] * omega[j] * sin(theta[i] - theta[j]);
+        }
+        // Gravity term
+        double mSumG = 0.0;
+        for (int k = i; k < N; k++) mSumG += mass[k];
+        F[i] -= mSumG * g * Len[i] * sin(theta[i]);
+    }
+
+    // Gaussian elimination with partial pivoting to solve M * alpha = F
+    // Work on augmented matrix [M | F]
+    double aug[MAX_PENDULUM_SEGMENTS][MAX_PENDULUM_SEGMENTS + 1];
+    for (int i = 0; i < N; i++) {
+        for (int j = 0; j < N; j++) aug[i][j] = M[i][j];
+        aug[i][N] = F[i];
+    }
+
+    for (int col = 0; col < N; col++) {
+        // Partial pivoting
+        int maxRow = col;
+        double maxVal = std::abs(aug[col][col]);
+        for (int row = col + 1; row < N; row++) {
+            if (std::abs(aug[row][col]) > maxVal) {
+                maxVal = std::abs(aug[row][col]);
+                maxRow = row;
+            }
+        }
+        if (maxRow != col) {
+            for (int j = 0; j <= N; j++) std::swap(aug[col][j], aug[maxRow][j]);
+        }
+        // Eliminate
+        double pivot = aug[col][col];
+        if (std::abs(pivot) < 1e-30) pivot = 1e-30; // avoid division by zero
+        for (int row = col + 1; row < N; row++) {
+            double factor = aug[row][col] / pivot;
+            for (int j = col; j <= N; j++) aug[row][j] -= factor * aug[col][j];
+        }
+    }
+
+    // Back-substitution
+    for (int i = N - 1; i >= 0; i--) {
+        alpha[i] = aug[i][N];
+        for (int j = i + 1; j < N; j++) alpha[i] -= aug[i][j] * alpha[j];
+        double diag = aug[i][i];
+        if (std::abs(diag) < 1e-30) diag = 1e-30;
+        alpha[i] /= diag;
+    }
+}
 
 void PendulumPhaseSpace::rk4Step(LiveSim& s, double dt) {
-    auto deriv = [&](double t1, double t2, double w1, double w2) {
-        double dth = t1 - t2;
-        double M = s.m1 + s.m2;
-        double cosd = cos(dth), sind = sin(dth);
-        double den1 = M * s.L1 - s.m2 * s.L1 * cosd * cosd;
-        double den2 = (s.L2 / s.L1) * den1;
-        double a1 = (s.m2*s.L1*w1*w1*sind*cosd + s.m2*s.g*sin(t2)*cosd
-                    + s.m2*s.L2*w2*w2*sind - M*s.g*sin(t1)) / den1;
-        double a2 = (-s.m2*s.L2*w2*w2*sind*cosd
-                    + M*(s.g*sin(t1)*cosd - s.L1*w1*w1*sind - s.g*sin(t2))) / den2;
-        return glm::dvec4{w1, w2, a1, a2};
-    };
-    auto st = glm::dvec4{s.theta1, s.theta2, s.omega1, s.omega2};
-    auto k1 = deriv(st.x, st.y, st.z, st.w);
-    auto h = st + 0.5*dt*k1;
-    auto k2 = deriv(h.x, h.y, h.z, h.w);
-    h = st + 0.5*dt*k2;
-    auto k3 = deriv(h.x, h.y, h.z, h.w);
-    h = st + dt*k3;
-    auto k4 = deriv(h.x, h.y, h.z, h.w);
-    auto ds = (k1 + 2.0*k2 + 2.0*k3 + k4) / 6.0;
-    s.theta1 += dt*ds.x; s.theta2 += dt*ds.y;
-    s.omega1 += dt*ds.z; s.omega2 += dt*ds.w;
+    int N = s.N;
+
+    // State: theta[0..N-1], omega[0..N-1]  (2N values)
+    double st_theta[MAX_PENDULUM_SEGMENTS], st_omega[MAX_PENDULUM_SEGMENTS];
+    double k1_t[MAX_PENDULUM_SEGMENTS], k1_w[MAX_PENDULUM_SEGMENTS];
+    double k2_t[MAX_PENDULUM_SEGMENTS], k2_w[MAX_PENDULUM_SEGMENTS];
+    double k3_t[MAX_PENDULUM_SEGMENTS], k3_w[MAX_PENDULUM_SEGMENTS];
+    double k4_t[MAX_PENDULUM_SEGMENTS], k4_w[MAX_PENDULUM_SEGMENTS];
+    double tmp_theta[MAX_PENDULUM_SEGMENTS], tmp_omega[MAX_PENDULUM_SEGMENTS];
+    double alpha[MAX_PENDULUM_SEGMENTS];
+
+    for (int i = 0; i < N; i++) { st_theta[i] = s.theta[i]; st_omega[i] = s.omega[i]; }
+
+    // k1
+    computeAccelerations(N, st_theta, st_omega, s.L, s.m, s.g, alpha);
+    for (int i = 0; i < N; i++) { k1_t[i] = st_omega[i]; k1_w[i] = alpha[i]; }
+
+    // k2
+    for (int i = 0; i < N; i++) {
+        tmp_theta[i] = st_theta[i] + 0.5 * dt * k1_t[i];
+        tmp_omega[i] = st_omega[i] + 0.5 * dt * k1_w[i];
+    }
+    computeAccelerations(N, tmp_theta, tmp_omega, s.L, s.m, s.g, alpha);
+    for (int i = 0; i < N; i++) { k2_t[i] = tmp_omega[i]; k2_w[i] = alpha[i]; }
+
+    // k3
+    for (int i = 0; i < N; i++) {
+        tmp_theta[i] = st_theta[i] + 0.5 * dt * k2_t[i];
+        tmp_omega[i] = st_omega[i] + 0.5 * dt * k2_w[i];
+    }
+    computeAccelerations(N, tmp_theta, tmp_omega, s.L, s.m, s.g, alpha);
+    for (int i = 0; i < N; i++) { k3_t[i] = tmp_omega[i]; k3_w[i] = alpha[i]; }
+
+    // k4
+    for (int i = 0; i < N; i++) {
+        tmp_theta[i] = st_theta[i] + dt * k3_t[i];
+        tmp_omega[i] = st_omega[i] + dt * k3_w[i];
+    }
+    computeAccelerations(N, tmp_theta, tmp_omega, s.L, s.m, s.g, alpha);
+    for (int i = 0; i < N; i++) { k4_t[i] = tmp_omega[i]; k4_w[i] = alpha[i]; }
+
+    // Combine
+    for (int i = 0; i < N; i++) {
+        s.theta[i] = st_theta[i] + dt * (k1_t[i] + 2.0*k2_t[i] + 2.0*k3_t[i] + k4_t[i]) / 6.0;
+        s.omega[i] = st_omega[i] + dt * (k1_w[i] + 2.0*k2_w[i] + 2.0*k3_w[i] + k4_w[i]) / 6.0;
+    }
 }
 
 glm::dvec2 PendulumPhaseSpace::tipPosition(const LiveSim& s) {
-    return {s.L1*sin(s.theta1) + s.L2*sin(s.theta2),
-           -s.L1*cos(s.theta1) - s.L2*cos(s.theta2)};
+    // Position of the Nth bob: sum of all segments
+    double x = 0.0, y = 0.0;
+    for (int i = 0; i < s.N; i++) {
+        x += s.L[i] * sin(s.theta[i]);
+        y -= s.L[i] * cos(s.theta[i]);
+    }
+    return {x, y};
 }
 
 void PendulumPhaseSpace::stepLiveSims(int stepsPerFrame, double dt) {
@@ -254,7 +407,10 @@ void PendulumPhaseSpace::stepLiveSims(int stepsPerFrame, double dt) {
         }
         sim.tipTrace.push_back(tipPosition(sim));
         if (sim.tipTrace.size() > 5000) sim.tipTrace.erase(sim.tipTrace.begin());
-        sim.phaseTrace.push_back({sim.theta1, sim.theta2});
+        // Phase trace uses the first two state variables (theta[0] and theta[1] or omega[0])
+        double px = sim.theta[0];
+        double py = (sim.N > 1) ? sim.theta[1] : sim.omega[0];
+        sim.phaseTrace.push_back({px, py});
         if (sim.phaseTrace.size() > 5000) sim.phaseTrace.erase(sim.phaseTrace.begin());
     }
 }
@@ -262,13 +418,14 @@ void PendulumPhaseSpace::stepLiveSims(int stepsPerFrame, double dt) {
 // == Shader generation ======================================================
 
 std::string PendulumPhaseSpace::buildShaderSource() {
+    int N = m_numPendulums;
     std::ostringstream s;
 
     s << "#version 430\n\n";
     s << "layout(local_size_x = 16, local_size_y = 16) in;\n";
     s << "layout(rgba32f, binding = 0) uniform image2D outTex;\n\n";
 
-    // Variable uniforms
+    // Variable uniforms: theta0..N-1, omega0..N-1, L0..N-1, m0..N-1, gravity
     auto names = varUniformNames();
     for (auto& v : names) {
         s << "uniform float " << v << ";\n";
@@ -277,61 +434,177 @@ std::string PendulumPhaseSpace::buildShaderSource() {
     s << "uniform int u_axis_x;\n";
     s << "uniform int u_axis_y;\n";
     s << "uniform vec2 u_center;\n";
-    s << "uniform vec2 u_range;\n";  // axis range
-    s << "uniform vec2 u_axis_min;\n"; // physical min of each axis (for tiling wrap)
+    s << "uniform vec2 u_range;\n";
+    s << "uniform vec2 u_axis_min;\n";
     s << "uniform float u_zoom;\n";
     s << "uniform int u_max_steps;\n";
     s << "uniform int u_measure;\n";
     s << "uniform float u_dt;\n";
     s << "uniform ivec2 u_resolution;\n";
+    s << "uniform int u_num_pendulums;\n";
     s << "layout(binding = 1) uniform sampler1D u_colormap;\n\n";
 
-    // RK4 double pendulum integrator
+    // Emit the total number of variables for this N
+    int numVars = 4 * N + 1;
+    s << "const int NUM_VARS = " << numVars << ";\n";
+    s << "const int NP = " << N << ";\n\n";
+
+    // -----------------------------------------------------------------------
+    // General N-pendulum physics in GLSL
+    // -----------------------------------------------------------------------
+
     s << R"(
-struct State { float t1, t2, w1, w2; };
-
-vec4 derivs(State s, float L1, float L2, float m1, float m2, float g) {
-    float dth = s.t1 - s.t2;
-    float M = m1 + m2;
-    float cosd = cos(dth), sind = sin(dth);
-    float den1 = M * L1 - m2 * L1 * cosd * cosd;
-    float den2 = (L2 / L1) * den1;
-    float a1 = (m2*L1*s.w1*s.w1*sind*cosd + m2*g*sin(s.t2)*cosd
-               + m2*L2*s.w2*s.w2*sind - M*g*sin(s.t1)) / den1;
-    float a2 = (-m2*L2*s.w2*s.w2*sind*cosd
-               + M*(g*sin(s.t1)*cosd - L1*s.w1*s.w1*sind - g*sin(s.t2))) / den2;
-    return vec4(s.w1, s.w2, a1, a2);
-}
-
-State rk4(State s, float L1, float L2, float m1, float m2, float g, float dt) {
-    vec4 k1 = derivs(s, L1, L2, m1, m2, g);
-    State h;
-    h.t1 = s.t1 + 0.5*dt*k1.x; h.t2 = s.t2 + 0.5*dt*k1.y;
-    h.w1 = s.w1 + 0.5*dt*k1.z; h.w2 = s.w2 + 0.5*dt*k1.w;
-    vec4 k2 = derivs(h, L1, L2, m1, m2, g);
-    h.t1 = s.t1 + 0.5*dt*k2.x; h.t2 = s.t2 + 0.5*dt*k2.y;
-    h.w1 = s.w1 + 0.5*dt*k2.z; h.w2 = s.w2 + 0.5*dt*k2.w;
-    vec4 k3 = derivs(h, L1, L2, m1, m2, g);
-    h.t1 = s.t1 + dt*k3.x; h.t2 = s.t2 + dt*k3.y;
-    h.w1 = s.w1 + dt*k3.z; h.w2 = s.w2 + dt*k3.w;
-    vec4 k4 = derivs(h, L1, L2, m1, m2, g);
-    vec4 ds = (k1 + 2.0*k2 + 2.0*k3 + k4) / 6.0;
-    State r;
-    r.t1 = s.t1 + dt*ds.x; r.t2 = s.t2 + dt*ds.y;
-    r.w1 = s.w1 + dt*ds.z; r.w2 = s.w2 + dt*ds.w;
-    return r;
-}
-
-float energy(State s, float L1, float L2, float m1, float m2, float g) {
-    float T = 0.5*m1*L1*L1*s.w1*s.w1
-            + 0.5*m2*(L1*L1*s.w1*s.w1 + L2*L2*s.w2*s.w2
-                      + 2.0*L1*L2*s.w1*s.w2*cos(s.t1 - s.t2));
-    float V = -(m1+m2)*g*L1*cos(s.t1) - m2*g*L2*cos(s.t2);
-    return T + V;
-}
+// N-pendulum state: theta[0..NP-1] and omega[0..NP-1]
+struct State {
+    float theta[NP];
+    float omega[NP];
+};
 
 const float PI = 3.14159265;
+)" R"(
+// Compute angular accelerations using the mass matrix formulation.
+// M[i][j] = sum(k=max(i,j)..N-1) m[k]*L[i]*L[j]*cos(theta[i]-theta[j])
+// F[i] = -sum_j sum(k=max(i,j)..N-1) m[k]*L[i]*L[j]*omega[j]^2*sin(theta[i]-theta[j])
+//         - sum(k=i..N-1) m[k]*g*L[i]*sin(theta[i])
+// Solve M * alpha = F via Gaussian elimination.
+void computeAccel(in State st, in float L[NP], in float mass[NP], float g,
+                  out float alpha[NP]) {
+    // Build mass matrix and force vector
+    float M[NP][NP];
+    float F[NP];
+)" R"(
+    for (int i = 0; i < NP; i++) {
+        F[i] = 0.0;
+        for (int j = 0; j < NP; j++) {
+            float mSum = 0.0;
+            int kStart = max(i, j);
+            for (int k = kStart; k < NP; k++) mSum += mass[k];
+            float dth = st.theta[i] - st.theta[j];
+            M[i][j] = mSum * L[i] * L[j] * cos(dth);
+            F[i] -= mSum * L[i] * L[j] * st.omega[j] * st.omega[j] * sin(dth);
+        }
+        // Gravity term
+        float mSumG = 0.0;
+        for (int k = i; k < NP; k++) mSumG += mass[k];
+        F[i] -= mSumG * g * L[i] * sin(st.theta[i]);
+    }
+)" R"(
+    // Gaussian elimination with partial pivoting on [M | F]
+    // We store the augmented row in M plus F as a separate column.
+    for (int col = 0; col < NP; col++) {
+        // Partial pivot
+        int maxRow = col;
+        float maxVal = abs(M[col][col]);
+        for (int row = col + 1; row < NP; row++) {
+            if (abs(M[row][col]) > maxVal) {
+                maxVal = abs(M[row][col]);
+                maxRow = row;
+            }
+        }
+        if (maxRow != col) {
+            for (int j = 0; j < NP; j++) {
+                float tmp = M[col][j]; M[col][j] = M[maxRow][j]; M[maxRow][j] = tmp;
+            }
+            float tmp = F[col]; F[col] = F[maxRow]; F[maxRow] = tmp;
+        }
+)" R"(
+        float pivot = M[col][col];
+        if (abs(pivot) < 1e-20) pivot = 1e-20;
+        for (int row = col + 1; row < NP; row++) {
+            float factor = M[row][col] / pivot;
+            for (int j = col; j < NP; j++) M[row][j] -= factor * M[col][j];
+            F[row] -= factor * F[col];
+        }
+    }
+    // Back-substitution
+    for (int i = NP - 1; i >= 0; i--) {
+        alpha[i] = F[i];
+        for (int j = i + 1; j < NP; j++) alpha[i] -= M[i][j] * alpha[j];
+        float diag = M[i][i];
+        if (abs(diag) < 1e-20) diag = 1e-20;
+        alpha[i] /= diag;
+    }
+}
+)" R"(
+// RK4 integrator for general N-pendulum
+State rk4(State st, float L[NP], float mass[NP], float g, float dt) {
+    float alpha[NP];
+    float kt[NP], kw[NP];
+    State tmp;
+    // Arrays to accumulate weighted sum of k-values
+    float sumT[NP], sumW[NP];
+    for (int i = 0; i < NP; i++) { sumT[i] = 0.0; sumW[i] = 0.0; }
 
+    // k1
+    computeAccel(st, L, mass, g, alpha);
+    for (int i = 0; i < NP; i++) { kt[i] = st.omega[i]; kw[i] = alpha[i]; }
+    for (int i = 0; i < NP; i++) { sumT[i] += kt[i]; sumW[i] += kw[i]; }
+    for (int i = 0; i < NP; i++) {
+        tmp.theta[i] = st.theta[i] + 0.5 * dt * kt[i];
+        tmp.omega[i] = st.omega[i] + 0.5 * dt * kw[i];
+    }
+
+    // k2
+    computeAccel(tmp, L, mass, g, alpha);
+    for (int i = 0; i < NP; i++) { kt[i] = tmp.omega[i]; kw[i] = alpha[i]; }
+    for (int i = 0; i < NP; i++) { sumT[i] += 2.0 * kt[i]; sumW[i] += 2.0 * kw[i]; }
+    for (int i = 0; i < NP; i++) {
+        tmp.theta[i] = st.theta[i] + 0.5 * dt * kt[i];
+        tmp.omega[i] = st.omega[i] + 0.5 * dt * kw[i];
+    }
+)" R"(
+    // k3
+    computeAccel(tmp, L, mass, g, alpha);
+    for (int i = 0; i < NP; i++) { kt[i] = tmp.omega[i]; kw[i] = alpha[i]; }
+    for (int i = 0; i < NP; i++) { sumT[i] += 2.0 * kt[i]; sumW[i] += 2.0 * kw[i]; }
+    for (int i = 0; i < NP; i++) {
+        tmp.theta[i] = st.theta[i] + dt * kt[i];
+        tmp.omega[i] = st.omega[i] + dt * kw[i];
+    }
+
+    // k4
+    computeAccel(tmp, L, mass, g, alpha);
+    for (int i = 0; i < NP; i++) { kt[i] = tmp.omega[i]; kw[i] = alpha[i]; }
+    for (int i = 0; i < NP; i++) { sumT[i] += kt[i]; sumW[i] += kw[i]; }
+
+    // Combine
+    State result;
+    for (int i = 0; i < NP; i++) {
+        result.theta[i] = st.theta[i] + dt * sumT[i] / 6.0;
+        result.omega[i] = st.omega[i] + dt * sumW[i] / 6.0;
+    }
+    return result;
+}
+)" R"(
+// Total energy of the N-pendulum system
+float energy(State st, float L[NP], float mass[NP], float g) {
+    // Positions of each bob (cumulative)
+    float px[NP], py[NP];
+    px[0] = L[0] * sin(st.theta[0]);
+    py[0] = -L[0] * cos(st.theta[0]);
+    for (int i = 1; i < NP; i++) {
+        px[i] = px[i-1] + L[i] * sin(st.theta[i]);
+        py[i] = py[i-1] - L[i] * cos(st.theta[i]);
+    }
+    // Velocities of each bob (cumulative)
+    float vx[NP], vy[NP];
+    vx[0] = L[0] * st.omega[0] * cos(st.theta[0]);
+    vy[0] = L[0] * st.omega[0] * sin(st.theta[0]);
+    for (int i = 1; i < NP; i++) {
+        vx[i] = vx[i-1] + L[i] * st.omega[i] * cos(st.theta[i]);
+        vy[i] = vy[i-1] + L[i] * st.omega[i] * sin(st.theta[i]);
+    }
+    float T = 0.0, V = 0.0;
+    for (int i = 0; i < NP; i++) {
+        T += 0.5 * mass[i] * (vx[i]*vx[i] + vy[i]*vy[i]);
+        V += mass[i] * g * py[i];  // py is negative when below pivot
+    }
+    return T + V;
+}
+)";
+
+    // Main function — stability measures adapted for N pendulums
+    s << R"(
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= u_resolution.x || px.y >= u_resolution.y) return;
@@ -344,84 +617,115 @@ void main() {
     ax = u_axis_min.x + mod(ax - u_axis_min.x, u_range.x);
     ay = u_axis_min.y + mod(ay - u_axis_min.y, u_range.y);
 
-    // Build variable array
-    float vars[9] = float[9](theta1, theta2, omega1, omega2, L1, L2, m1, m2, gravity);
+    // Build variable array from uniforms
+    float vars[NUM_VARS];
+)";
+
+    // Assign uniform values into the vars array
+    for (int i = 0; i < numVars; i++) {
+        s << "    vars[" << i << "] = " << names[i] << ";\n";
+    }
+
+    s << R"(
     vars[u_axis_x] = ax;
     vars[u_axis_y] = ay;
 
-    State s;
-    s.t1 = vars[0]; s.t2 = vars[1]; s.w1 = vars[2]; s.w2 = vars[3];
-    float pL1 = vars[4], pL2 = vars[5], pm1 = vars[6], pm2 = vars[7], pg = vars[8];
+    // Unpack into State + parameters
+    State st;
+    float pL[NP], pm[NP];
+    for (int i = 0; i < NP; i++) st.theta[i] = vars[i];
+    for (int i = 0; i < NP; i++) st.omega[i] = vars[NP + i];
+    for (int i = 0; i < NP; i++) pL[i] = vars[2*NP + i];
+    for (int i = 0; i < NP; i++) pm[i] = vars[3*NP + i];
+    float pg = vars[4*NP];
 
     float result = 0.0;
-
+)" R"(
     if (u_measure == 0) {
-        // Flip time
+        // Flip time: any |theta[i]| > pi
         for (int i = 0; i < u_max_steps; i++) {
-            s = rk4(s, pL1, pL2, pm1, pm2, pg, u_dt);
-            if (abs(s.t1) > PI || abs(s.t2) > PI) {
+            st = rk4(st, pL, pm, pg, u_dt);
+            bool flipped = false;
+            for (int j = 0; j < NP; j++) {
+                if (abs(st.theta[j]) > PI) { flipped = true; break; }
+            }
+            if (flipped) {
                 result = float(i) / float(u_max_steps);
                 break;
             }
             if (i == u_max_steps - 1) result = 1.0;
         }
+)" R"(
     } else if (u_measure == 1) {
-        // Lyapunov exponent
+        // Lyapunov exponent: perturb theta[0], measure 2N-dimensional divergence
         float eps = 1e-5;
-        State s2 = s;
-        s2.t1 += eps;
+        State st2 = st;
+        st2.theta[0] += eps;
         float lyap = 0.0;
         int count = 0;
         for (int i = 0; i < u_max_steps; i++) {
-            s  = rk4(s,  pL1, pL2, pm1, pm2, pg, u_dt);
-            s2 = rk4(s2, pL1, pL2, pm1, pm2, pg, u_dt);
+            st  = rk4(st,  pL, pm, pg, u_dt);
+            st2 = rk4(st2, pL, pm, pg, u_dt);
             if ((i + 1) % 10 == 0) {
-                float d = sqrt((s2.t1-s.t1)*(s2.t1-s.t1) + (s2.t2-s.t2)*(s2.t2-s.t2)
-                              +(s2.w1-s.w1)*(s2.w1-s.w1) + (s2.w2-s.w2)*(s2.w2-s.w2));
+                float d = 0.0;
+                for (int j = 0; j < NP; j++) {
+                    float dth = st2.theta[j] - st.theta[j];
+                    float dw  = st2.omega[j] - st.omega[j];
+                    d += dth*dth + dw*dw;
+                }
+                d = sqrt(d);
                 if (d > 0.0) {
                     lyap += log(d / eps);
                     count++;
                     float scale = eps / d;
-                    s2.t1 = s.t1 + (s2.t1 - s.t1) * scale;
-                    s2.t2 = s.t2 + (s2.t2 - s.t2) * scale;
-                    s2.w1 = s.w1 + (s2.w1 - s.w1) * scale;
-                    s2.w2 = s.w2 + (s2.w2 - s.w2) * scale;
+                    for (int j = 0; j < NP; j++) {
+                        st2.theta[j] = st.theta[j] + (st2.theta[j] - st.theta[j]) * scale;
+                        st2.omega[j] = st.omega[j] + (st2.omega[j] - st.omega[j]) * scale;
+                    }
                 }
             }
         }
         float exponent = count > 0 ? lyap / (float(count) * 10.0 * u_dt) : 0.0;
-        // Map: -5..+5 -> 0..1
         result = clamp(exponent / 10.0 + 0.5, 0.0, 1.0);
+)" R"(
     } else if (u_measure == 2) {
         // Energy variation
-        float E0 = energy(s, pL1, pL2, pm1, pm2, pg);
+        float E0 = energy(st, pL, pm, pg);
         float maxVar = 0.0;
         for (int i = 0; i < u_max_steps; i++) {
-            s = rk4(s, pL1, pL2, pm1, pm2, pg, u_dt);
-            float E = energy(s, pL1, pL2, pm1, pm2, pg);
+            st = rk4(st, pL, pm, pg, u_dt);
+            float E = energy(st, pL, pm, pg);
             float v = abs(E - E0) / max(abs(E0), 1e-10);
             maxVar = max(maxVar, v);
         }
-        // Map log10 variation: -10..2 -> 0..1
         float logVar = log(max(maxVar, 1e-10)) / log(10.0);
         result = clamp((logVar + 10.0) / 12.0, 0.0, 1.0);
+)" R"(
     } else if (u_measure == 3) {
-        // Final angular velocity
+        // Final angular velocity: sum of |omega[i]|
         for (int i = 0; i < u_max_steps; i++) {
-            s = rk4(s, pL1, pL2, pm1, pm2, pg, u_dt);
+            st = rk4(st, pL, pm, pg, u_dt);
         }
-        result = clamp((abs(s.w1) + abs(s.w2)) / 20.0, 0.0, 1.0);
+        float totalW = 0.0;
+        for (int j = 0; j < NP; j++) totalW += abs(st.omega[j]);
+        result = clamp(totalW / 20.0, 0.0, 1.0);
+)" R"(
     } else if (u_measure == 4) {
-        // Periodicity
-        float initT1 = s.t1, initT2 = s.t2, initW1 = s.w1, initW2 = s.w2;
+        // Periodicity: 2N-dimensional return distance
+        float initTheta[NP], initOmega[NP];
+        for (int j = 0; j < NP; j++) { initTheta[j] = st.theta[j]; initOmega[j] = st.omega[j]; }
         float minDist = 1e10;
         int skip = u_max_steps / 10;
         for (int i = 0; i < u_max_steps; i++) {
-            s = rk4(s, pL1, pL2, pm1, pm2, pg, u_dt);
+            st = rk4(st, pL, pm, pg, u_dt);
             if (i > skip) {
-                float dt1 = s.t1 - initT1, dt2 = s.t2 - initT2;
-                float dw1 = s.w1 - initW1, dw2 = s.w2 - initW2;
-                float d = sqrt(dt1*dt1 + dt2*dt2 + dw1*dw1 + dw2*dw2);
+                float d = 0.0;
+                for (int j = 0; j < NP; j++) {
+                    float dth = st.theta[j] - initTheta[j];
+                    float dw  = st.omega[j] - initOmega[j];
+                    d += dth*dth + dw*dw;
+                }
+                d = sqrt(d);
                 minDist = min(minDist, d);
             }
         }
@@ -523,6 +827,7 @@ void PendulumPhaseSpace::dispatchCompute(int w, int h) {
     glUniform1i(glGetUniformLocation(m_computeProgram, "u_measure"), m_measure);
     glUniform1f(glGetUniformLocation(m_computeProgram, "u_dt"), m_dt);
     glUniform2i(glGetUniformLocation(m_computeProgram, "u_resolution"), w, h);
+    glUniform1i(glGetUniformLocation(m_computeProgram, "u_num_pendulums"), m_numPendulums);
 
     glDispatchCompute((w + 15) / 16, (h + 15) / 16, 1);
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
@@ -533,6 +838,29 @@ void PendulumPhaseSpace::dispatchCompute(int w, int h) {
 // == Custom UI ==============================================================
 
 void PendulumPhaseSpace::drawCustomUI() {
+    // Number of pendulums slider
+    int np = m_numPendulums;
+    if (ImGui::SliderInt("Pendulums", &np, 1, MAX_PENDULUM_SEGMENTS)) {
+        if (np != m_numPendulums) {
+            m_numPendulums = np;
+            // Choose sensible default axes
+            if (m_numPendulums == 1) {
+                m_axisX = 0; // theta[0]
+                m_axisY = 1; // omega[0]
+            } else {
+                m_axisX = 0; // theta[0]
+                m_axisY = 1; // theta[1]
+            }
+            rebuildVars();
+            m_centerX = m_allVars[m_axisX].value;
+            m_centerY = m_allVars[m_axisY].value;
+            rebuildSliders();
+            m_liveSims.clear();
+            m_shaderDirty = true;
+            m_dirty = true;
+        }
+    }
+
     // Measure selector
     if (ImGui::BeginCombo("Measure", MEASURE_NAMES[m_measure])) {
         for (int i = 0; i < NUM_MEASURES; i++) {
@@ -621,9 +949,13 @@ void PendulumPhaseSpace::drawSimPanel() {
 
         float cx = canvasPos.x + canvasSize.x * 0.5f;
         float cy = canvasPos.y + canvasSize.y * 0.35f;
-        // Scale: fit ~4 units of pendulum length into canvas
+        // Scale: fit total pendulum length into canvas
         float maxLen = 0;
-        for (auto& sim : m_liveSims) maxLen = std::max(maxLen, (float)(sim.L1 + sim.L2));
+        for (auto& sim : m_liveSims) {
+            float totalL = 0;
+            for (int i = 0; i < sim.N; i++) totalL += (float)sim.L[i];
+            maxLen = std::max(maxLen, totalL);
+        }
         float scale = std::min(canvasSize.x, canvasSize.y) * 0.4f / std::max(maxLen, 0.1f);
 
         for (auto& sim : m_liveSims) {
@@ -640,17 +972,21 @@ void PendulumPhaseSpace::drawSimPanel() {
                 }
             }
 
-            // Draw pendulum
-            float j1x = cx + (float)(sim.L1 * sin(sim.theta1)) * scale;
-            float j1y = cy + (float)(sim.L1 * cos(sim.theta1)) * scale;
-            float j2x = j1x + (float)(sim.L2 * sin(sim.theta2)) * scale;
-            float j2y = j1y + (float)(sim.L2 * cos(sim.theta2)) * scale;
-
-            draw->AddLine(ImVec2(cx, cy), ImVec2(j1x, j1y), sim.color, 2.0f);
-            draw->AddLine(ImVec2(j1x, j1y), ImVec2(j2x, j2y), sim.color, 2.0f);
-            draw->AddCircleFilled(ImVec2(cx, cy), 3, IM_COL32(200, 200, 200, 255));
-            draw->AddCircleFilled(ImVec2(j1x, j1y), 4, sim.color);
-            draw->AddCircleFilled(ImVec2(j2x, j2y), 5, sim.color);
+            // Draw N-segment pendulum
+            float prevX = cx, prevY = cy;
+            for (int seg = 0; seg < sim.N; seg++) {
+                // Absolute angle for each segment
+                float jx = prevX + (float)(sim.L[seg] * sin(sim.theta[seg])) * scale;
+                float jy = prevY + (float)(sim.L[seg] * cos(sim.theta[seg])) * scale;
+                draw->AddLine(ImVec2(prevX, prevY), ImVec2(jx, jy), sim.color, 2.0f);
+                float bobSize = (seg == sim.N - 1) ? 5.0f : 4.0f;
+                if (seg == 0) {
+                    draw->AddCircleFilled(ImVec2(prevX, prevY), 3, IM_COL32(200, 200, 200, 255));
+                }
+                draw->AddCircleFilled(ImVec2(jx, jy), bobSize, sim.color);
+                prevX = jx;
+                prevY = jy;
+            }
         }
 
         ImGui::Dummy(canvasSize);
@@ -662,7 +998,9 @@ void PendulumPhaseSpace::drawSimPanel() {
     {
         ImVec2 plotSize(ImGui::GetContentRegionAvail().x, ImGui::GetContentRegionAvail().y);
         if (ImPlot::BeginPlot("##phase_traj", plotSize, ImPlotFlags_Equal)) {
-            ImPlot::SetupAxes(m_allVars[0].label.c_str(), m_allVars[1].label.c_str());
+            const char* xLabel = m_allVars[m_axisX].label.c_str();
+            const char* yLabel = m_allVars[m_axisY].label.c_str();
+            ImPlot::SetupAxes(xLabel, yLabel);
 
             static std::vector<double> xs, ys;
             for (int si = 0; si < (int)m_liveSims.size(); si++) {
