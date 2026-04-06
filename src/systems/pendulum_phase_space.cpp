@@ -750,50 +750,7 @@ void PendulumPhaseSpace::recompileShader() {
     if (!m_shaderDirty) return;
     m_shaderDirty = false;
 
-    // Pre-compile all N=1..MAX on first call
-    if (!m_precompiled) {
-        m_precompiled = true;
-        int savedN = m_numPendulums;
-        for (int n = 1; n <= MAX_PENDULUM_SEGMENTS; n++) {
-            m_numPendulums = n;
-            std::string src = buildShaderSource();
-            const char* c = src.c_str();
-            GLuint sh = glCreateShader(GL_COMPUTE_SHADER);
-            glShaderSource(sh, 1, &c, nullptr);
-            glCompileShader(sh);
-            int ok;
-            glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
-            if (ok) {
-                GLuint prog = glCreateProgram();
-                glAttachShader(prog, sh);
-                glLinkProgram(prog);
-                glDeleteShader(sh);
-                glGetProgramiv(prog, GL_LINK_STATUS, &ok);
-                if (ok) {
-                    m_precompiledPrograms[n] = prog;
-                } else {
-                    glDeleteProgram(prog);
-                }
-            } else {
-                char buf[4096];
-                glGetShaderInfoLog(sh, sizeof(buf), nullptr, buf);
-                std::cerr << "[PendulumPhaseSpace] N=" << n << " compile error:\n" << buf << "\n";
-                glDeleteShader(sh);
-            }
-        }
-        m_numPendulums = savedN;
-    }
-
-    // Use pre-compiled program for current N
-    int N = m_numPendulums;
-    if (N >= 1 && N <= MAX_PENDULUM_SEGMENTS && m_precompiledPrograms[N]) {
-        m_computeProgram = m_precompiledPrograms[N];
-        m_lastError.clear();
-        m_dirty = true;
-        return;
-    }
-
-    // Fallback: compile on demand
+    // Compile shader for current N on demand
     if (m_computeProgram) { glDeleteProgram(m_computeProgram); m_computeProgram = 0; }
 
     std::string src = buildShaderSource();

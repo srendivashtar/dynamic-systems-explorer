@@ -1,3 +1,27 @@
+add_executable(all_systems_test
+    all_systems_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/lorenz.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/double_pendulum.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/complex_fractal.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/pendulum_phase_space.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/fractal_formula.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/island_simulator.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/island_layer_shaders.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/medieval_economy.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/medieval_shaders.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/bee_colony.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/bee_shaders.cpp
+    ${CMAKE_SOURCE_DIR}/src/render/shader_compiler.cpp
+    ${CMAKE_SOURCE_DIR}/src/render/colormap.cpp
+    ${CMAKE_SOURCE_DIR}/src/render/gpu_renderer.cpp
+    ${CMAKE_SOURCE_DIR}/src/render/trajectory_renderer.cpp
+    ${CMAKE_SOURCE_DIR}/src/sim/integrator.cpp
+    ${CMAKE_SOURCE_DIR}/src/export/screenshot.cpp
+    ${CMAKE_SOURCE_DIR}/src/export/csv_export.cpp
+)
+target_include_directories(all_systems_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(all_systems_test PRIVATE imgui_lib implot_lib glad_gl glfw glm::glm stb_lib)
+
 add_executable(medieval_test
     medieval_test.cpp
     ${CMAKE_SOURCE_DIR}/src/systems/medieval_economy.cpp

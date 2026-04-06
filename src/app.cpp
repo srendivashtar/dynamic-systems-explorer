@@ -22,7 +22,7 @@ void App::init() {
     m_systems.push_back(std::make_unique<MedievalEconomy>());
     m_systems.push_back(std::make_unique<BeeColony>());
     m_systems.push_back(std::make_unique<ComplexFractal>());
-    m_currentSystem = 3; // start on medieval economy
+    m_currentSystem = 4; // start on bee colony
 }
 
 void App::update() {
