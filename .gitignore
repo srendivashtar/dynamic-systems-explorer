@@ -1,0 +1,6 @@
+build/
+imgui.ini
+*.log
+*.txt
+!CMakeLists.txt
+!README.md
