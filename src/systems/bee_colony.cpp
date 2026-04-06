@@ -769,6 +769,17 @@ void BeeColony::updateColonyStats() {
     }
 
     m_stats = newStats;
+
+    // Record history for graphs
+    m_histPopulation[m_historyIdx] = (float)newStats.totalPopulation;
+    m_histHoney[m_historyIdx] = newStats.honeyReserves;
+    m_histBrood[m_historyIdx] = (float)newStats.broodCount;
+    m_histTemperature[m_historyIdx] = newStats.avgTemperature;
+    m_histForagers[m_historyIdx] = (float)newStats.foragerCount;
+    m_histNurses[m_historyIdx] = (float)newStats.nurseCount;
+    m_histGuards[m_historyIdx] = (float)newStats.guardCount;
+    m_historyIdx = (m_historyIdx + 1) % STATS_HISTORY_SIZE;
+    if (m_historyCount < STATS_HISTORY_SIZE) m_historyCount++;
 }
 
 // ── Orchestrate all CPU per-tick logic ─────────────────────────
@@ -1293,6 +1304,136 @@ void BeeColony::drawCustomUI() {
     if (!m_lastError.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.3f, 0.3f, 1));
         ImGui::TextWrapped("Error: %s", m_lastError.c_str());
+        ImGui::PopStyleColor();
+    }
+}
+
+// ── Stats Panel (right-hand pane with graphs) ──────────────────
+
+void BeeColony::drawStatsPanel() {
+    if (m_historyCount < 2) {
+        ImGui::TextDisabled("Collecting data... (press Play)");
+        return;
+    }
+
+    int count = m_historyCount;
+    int startIdx = (m_historyIdx - count + STATS_HISTORY_SIZE) % STATS_HISTORY_SIZE;
+
+    // Helper to get history value at sequential index i
+    auto getVal = [&](const float* buf, int i) -> float {
+        return buf[(startIdx + i) % STATS_HISTORY_SIZE];
+    };
+
+    // Build sequential arrays for ImPlot
+    static std::vector<float> xs, popY, honeyY, broodY, tempY, foragerY, nurseY, guardY;
+    xs.resize(count); popY.resize(count); honeyY.resize(count); broodY.resize(count);
+    tempY.resize(count); foragerY.resize(count); nurseY.resize(count); guardY.resize(count);
+
+    for (int i = 0; i < count; i++) {
+        xs[i] = (float)i;
+        popY[i] = getVal(m_histPopulation, i);
+        honeyY[i] = getVal(m_histHoney, i);
+        broodY[i] = getVal(m_histBrood, i);
+        tempY[i] = getVal(m_histTemperature, i);
+        foragerY[i] = getVal(m_histForagers, i);
+        nurseY[i] = getVal(m_histNurses, i);
+        guardY[i] = getVal(m_histGuards, i);
+    }
+
+    float panelW = ImGui::GetContentRegionAvail().x;
+    float graphH = 120;
+
+    // Population graph
+    if (ImPlot::BeginPlot("##population", ImVec2(panelW, graphH), ImPlotFlags_NoLegend)) {
+        ImPlot::SetupAxes("", "Bees", ImPlotAxisFlags_NoLabel, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxisLimits(ImAxis_X1, 0, (double)count, ImPlotCond_Always);
+        ImPlot::PushStyleColor(ImPlotCol_Line, ImVec4(1.0f, 0.8f, 0.2f, 1.0f));
+        ImPlot::PlotLine("Total", xs.data(), popY.data(), count);
+        ImPlot::PopStyleColor();
+        ImPlot::PushStyleColor(ImPlotCol_Line, ImVec4(1.0f, 0.3f, 0.3f, 1.0f));
+        ImPlot::PlotLine("Foragers", xs.data(), foragerY.data(), count);
+        ImPlot::PopStyleColor();
+        ImPlot::PushStyleColor(ImPlotCol_Line, ImVec4(0.3f, 0.5f, 1.0f, 1.0f));
+        ImPlot::PlotLine("Nurses", xs.data(), nurseY.data(), count);
+        ImPlot::PopStyleColor();
+        ImPlot::PushStyleColor(ImPlotCol_Line, ImVec4(0.3f, 0.9f, 0.3f, 1.0f));
+        ImPlot::PlotLine("Guards", xs.data(), guardY.data(), count);
+        ImPlot::PopStyleColor();
+        ImPlot::EndPlot();
+    }
+    ImGui::Text("Population: %d", m_stats.totalPopulation);
+
+    ImGui::Separator();
+
+    // Honey reserves graph
+    if (ImPlot::BeginPlot("##honey", ImVec2(panelW, graphH), ImPlotFlags_NoLegend)) {
+        ImPlot::SetupAxes("", "Honey", ImPlotAxisFlags_NoLabel, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxisLimits(ImAxis_X1, 0, (double)count, ImPlotCond_Always);
+        ImPlot::PushStyleColor(ImPlotCol_Line, ImVec4(1.0f, 0.75f, 0.0f, 1.0f));
+        ImPlot::PlotLine("Honey", xs.data(), honeyY.data(), count);
+        ImPlot::PopStyleColor();
+        ImPlot::EndPlot();
+    }
+    ImGui::Text("Honey: %.1f / %.0f", m_stats.honeyReserves, m_stats.honeyCapacity);
+
+    ImGui::Separator();
+
+    // Brood + Temperature graph
+    if (ImPlot::BeginPlot("##brood_temp", ImVec2(panelW, graphH), ImPlotFlags_NoLegend)) {
+        ImPlot::SetupAxes("", "", ImPlotAxisFlags_NoLabel, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxisLimits(ImAxis_X1, 0, (double)count, ImPlotCond_Always);
+        ImPlot::PushStyleColor(ImPlotCol_Line, ImVec4(0.9f, 0.9f, 0.9f, 1.0f));
+        ImPlot::PlotLine("Brood", xs.data(), broodY.data(), count);
+        ImPlot::PopStyleColor();
+        ImPlot::PushStyleColor(ImPlotCol_Line, ImVec4(1.0f, 0.4f, 0.2f, 1.0f));
+        ImPlot::PlotLine("Temp", xs.data(), tempY.data(), count);
+        ImPlot::PopStyleColor();
+        ImPlot::EndPlot();
+    }
+    ImGui::Text("Brood: %d  Temp: %.1f C (target: %.1f)",
+                m_stats.broodCount, m_stats.avgTemperature, m_targetTemp);
+
+    ImGui::Separator();
+
+    // Role distribution bar
+    ImGui::Text("Role Distribution:");
+    float total = (float)std::max(m_stats.totalPopulation, 1);
+    struct RoleBar { const char* name; int count; ImU32 color; };
+    RoleBar roles[] = {
+        {"Forager", m_stats.foragerCount, IM_COL32(255, 80, 80, 255)},
+        {"Nurse",   m_stats.nurseCount,   IM_COL32(80, 130, 255, 255)},
+        {"Builder", m_stats.builderCount, IM_COL32(255, 220, 50, 255)},
+        {"Guard",   m_stats.guardCount,   IM_COL32(80, 220, 80, 255)},
+        {"Heater",  m_stats.heaterCount,  IM_COL32(255, 160, 50, 255)},
+        {"Scout",   m_stats.scoutCount,   IM_COL32(180, 80, 255, 255)},
+        {"Drone",   m_stats.droneCount,   IM_COL32(150, 150, 150, 255)},
+    };
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    ImVec2 barPos = ImGui::GetCursorScreenPos();
+    float barW = panelW - 10;
+    float barH = 20;
+    float x = barPos.x;
+    for (auto& r : roles) {
+        float w = (r.count / total) * barW;
+        if (w > 1.0f) {
+            draw->AddRectFilled(ImVec2(x, barPos.y), ImVec2(x + w, barPos.y + barH), r.color);
+            if (w > 30) {
+                char lbl[32];
+                snprintf(lbl, sizeof(lbl), "%s:%d", r.name, r.count);
+                draw->AddText(ImVec2(x + 2, barPos.y + 2), IM_COL32(0, 0, 0, 255), lbl);
+            }
+        }
+        x += w;
+    }
+    ImGui::Dummy(ImVec2(barW, barH + 5));
+
+    // Season + events
+    const char* seasons[] = {"Spring", "Summer", "Autumn", "Winter"};
+    int seasonIdx = (m_tick / 1000) % 4;
+    ImGui::Text("Season: %s (tick %d)", seasons[seasonIdx], m_tick);
+    if (m_activeEvent != ColonyEvent::None) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.3f, 0.3f, 1));
+        ImGui::Text("EVENT: %s (%d ticks left)", COLONY_EVENT_NAMES[(int)m_activeEvent], m_eventTicksLeft);
         ImGui::PopStyleColor();
     }
 }

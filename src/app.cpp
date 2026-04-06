@@ -74,6 +74,7 @@ void App::renderUI() {
         ImGui::DockBuilderDockWindow("Systems", dockLeft);
         ImGui::DockBuilderDockWindow("Viewport", dockCenter);
         ImGui::DockBuilderDockWindow("Simulation", dockRightTop);
+        ImGui::DockBuilderDockWindow("Colony Stats", dockRightTop);
         ImGui::DockBuilderDockWindow("Info", dockRightBottom);
         ImGui::DockBuilderDockWindow("Controls", dockRightBottom);
         ImGui::DockBuilderFinish(dockId);
@@ -336,13 +337,23 @@ void App::drawInfoPanel() {
 // ── Simulation Panel ────────────────────────────────────────
 
 void App::drawSimulationPanel() {
+    // Pendulum sim panel
     auto* phase = dynamic_cast<PendulumPhaseSpace*>(m_systems[m_currentSystem].get());
-    if (!phase) return;
-    if (!m_showSimPanel) return;
+    if (phase && m_showSimPanel) {
+        ImGui::Begin("Simulation", &m_showSimPanel);
+        phase->drawSimPanel();
+        ImGui::End();
+        return;
+    }
 
-    ImGui::Begin("Simulation", &m_showSimPanel);
-    phase->drawSimPanel();
-    ImGui::End();
+    // Bee colony stats panel
+    auto* bees = dynamic_cast<BeeColony*>(m_systems[m_currentSystem].get());
+    if (bees && m_showSimPanel) {
+        ImGui::Begin("Colony Stats", &m_showSimPanel);
+        bees->drawStatsPanel();
+        ImGui::End();
+        return;
+    }
 }
 
 // ── Input forwarding ────────────────────────────────────────

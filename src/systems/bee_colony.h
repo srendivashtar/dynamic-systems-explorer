@@ -117,6 +117,7 @@ public:
     void onKeyPress(int key) override;
 
     void drawCustomUI();
+    void drawStatsPanel(); // right-hand panel with graphs
 
     // Public simulation control
     void advanceTick();
@@ -162,6 +163,18 @@ private:
 
     // ── CPU state: colony statistics ──
     ColonyStats m_stats = {};
+
+    // History for graphs (circular buffer, max 500 points)
+    static constexpr int STATS_HISTORY_SIZE = 500;
+    int m_historyIdx = 0;
+    int m_historyCount = 0;
+    float m_histPopulation[STATS_HISTORY_SIZE] = {};
+    float m_histHoney[STATS_HISTORY_SIZE] = {};
+    float m_histBrood[STATS_HISTORY_SIZE] = {};
+    float m_histTemperature[STATS_HISTORY_SIZE] = {};
+    float m_histForagers[STATS_HISTORY_SIZE] = {};
+    float m_histNurses[STATS_HISTORY_SIZE] = {};
+    float m_histGuards[STATS_HISTORY_SIZE] = {};
 
     // ── Player parameters ──
     float m_foragerPct      = 40.0f;    // % of new adults become foragers
