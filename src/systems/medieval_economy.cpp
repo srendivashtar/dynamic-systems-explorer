@@ -972,7 +972,7 @@ void MedievalEconomy::dispatchCompute(int w, int h) {
 
     // Pre-seeding: run many ticks per frame without full compositing
     if (m_preseeding) {
-        int batchSize = 500; // ticks per frame during preseed
+        int batchSize = 100; // reduced for UI responsiveness
         int remaining = m_preseedTicks - m_preseedProgress;
         int toRun = std::min(batchSize, remaining);
 

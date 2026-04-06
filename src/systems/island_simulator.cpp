@@ -673,8 +673,8 @@ void IslandSimulator::dispatchCompute(int w, int h) {
 
     // Pre-seeding: run many ticks without visualization, batched per frame
     if (m_preseeding) {
-        // Run 500 ticks per frame during preseed (fast, no compositing overhead)
-        int batchSize = 500;
+        // Small batches to keep UI responsive during preseed
+        int batchSize = 50;
         int remaining = m_preseedTicks - m_preseedProgress;
         int toRun = std::min(batchSize, remaining);
         for (int t = 0; t < toRun; t++) {

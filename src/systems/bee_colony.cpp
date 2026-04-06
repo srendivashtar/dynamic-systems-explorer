@@ -918,14 +918,14 @@ void BeeColony::dispatchCompute(int w, int h) {
         updateFlowers();
 
         // Start pre-seeding
-        m_preseedTicks = 2000;
-        m_preseeding = (m_preseedTicks > 0);
+        // Don't auto-preseed — let user click Play or Pre-seed button
+        m_preseeding = false;
         m_preseedProgress = 0;
     }
 
     // Pre-seeding: run many ticks per frame without full compositing
     if (m_preseeding) {
-        int batchSize = 200; // ticks per frame during preseed
+        int batchSize = 10; // small batches to stay responsive
         int remaining = m_preseedTicks - m_preseedProgress;
         int toRun = std::min(batchSize, remaining);
 
