@@ -7,12 +7,30 @@ GPU-accelerated interactive simulator for exploring complex dynamic systems. Bui
 ### Complex Fractal
 Mandelbrot set and 7 fractal variants (Burning Ship, Tricorn, Phoenix, Nova, Collatz, Lyapunov) with custom expression parser. Double-precision deep zoom with auto-scaling iterations.
 
-![Mandelbrot Set](screenshots/fractal_mandelbrot.png)
+| | |
+|---|---|
+| ![Mandelbrot](screenshots/fractal_mandelbrot.png) | ![Seahorse Valley](screenshots/fractal_seahorse.png) |
+| *Classic Mandelbrot Set* | *Seahorse Valley (200x zoom)* |
+| ![Burning Ship](screenshots/fractal_burning_ship.png) | ![Cubic Mandelbrot](screenshots/fractal_cubic.png) |
+| *Burning Ship Fractal* | *Cubic Mandelbrot (n=3)* |
+| ![Nova](screenshots/fractal_nova.png) | ![Spiral](screenshots/fractal_spiral.png) |
+| *Nova (Newton's Method)* | *Spiral Multibrot (n=2+0.5i)* |
+| ![Phoenix](screenshots/fractal_phoenix.png) | ![Tricorn](screenshots/fractal_tricorn.png) |
+| *Phoenix Fractal* | *Tricorn (Mandelbar)* |
 
 ### N-Pendulum Phase Space
 Phase space stability map for 1-10 coupled pendulums. 5 stability measures (flip time, Lyapunov exponent, energy variation, angular velocity, periodicity). Interactive live simulation panel with pendulum animation.
 
-![Pendulum Phase Space](screenshots/pendulum_phase_space.png)
+| | |
+|---|---|
+| ![Flip Time](screenshots/pendulum_flip_time.png) | ![Lyapunov](screenshots/pendulum_lyapunov.png) |
+| *Flip Time — classic double pendulum* | *Lyapunov Exponent — chaos measure* |
+| ![Asymmetric](screenshots/pendulum_asymmetric.png) | ![Energy](screenshots/pendulum_energy.png) |
+| *Asymmetric Arms (L1=0.5, L2=1.5)* | *Energy Variation* |
+| ![Spinning](screenshots/pendulum_spinning.png) | ![Periodicity](screenshots/pendulum_periodicity.png) |
+| *Initial Angular Velocity (ω₁=2)* | *Periodicity — return to start* |
+| ![Heavy](screenshots/pendulum_heavy.png) | ![Velocity](screenshots/pendulum_velocity.png) |
+| *Lyapunov with Heavy Mass (m₂=5)* | *Final Angular Velocity* |
 
 ### Tropical Island Ecosystem
 12-layer physically-based island simulation on a Sipadan-style volcanic seamount:

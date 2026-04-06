@@ -1,3 +1,14 @@
+add_executable(screenshot_varied
+    screenshot_varied.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/complex_fractal.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/pendulum_phase_space.cpp
+    ${CMAKE_SOURCE_DIR}/src/systems/fractal_formula.cpp
+    ${CMAKE_SOURCE_DIR}/src/render/shader_compiler.cpp
+    ${CMAKE_SOURCE_DIR}/src/render/colormap.cpp
+)
+target_include_directories(screenshot_varied PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(screenshot_varied PRIVATE imgui_lib implot_lib glad_gl glfw glm::glm stb_lib)
+
 add_executable(screenshot_all
     screenshot_all.cpp
     ${CMAKE_SOURCE_DIR}/src/systems/lorenz.cpp

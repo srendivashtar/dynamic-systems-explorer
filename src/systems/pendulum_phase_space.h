@@ -61,6 +61,7 @@ public:
 
     const std::vector<PhaseVarState>& allVars() const { return m_allVars; }
     const std::string& lastError() const { return m_lastError; }
+    void setMeasure(int m) { m_measure = m; m_shaderDirty = true; m_dirty = true; }
     int measure() const { return m_measure; }
     const std::vector<LiveSim>& liveSims() const { return m_liveSims; }
 
